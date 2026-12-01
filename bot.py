@@ -1,102 +1,173 @@
 
- 
 import asyncio
+import base64
 import json
 import logging
 import os
+import re
 import time
+from datetime import datetime, timezone
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
-from otcharts import Client
-from telegram import Update
+from aiohttp import web
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
     ContextTypes,
+    filters,
 )
 
-# ==================================================
+# ============================================================
 # CONFIGURACION
-# ==================================================
+# ============================================================
 
-TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-OTCHARTS_KEY = os.environ["OTCHARTS_API_KEY"]
-WEBHOOK_SECRET = os.environ["TELEGRAM_WEBHOOK_SECRET"]
-BASE_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
+TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+
 PORT = int(os.environ.get("PORT", "10000"))
+BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
 
-VENUE = "quotex"
-TIMEFRAMES = {"M1": 60, "M5": 300, "M10": 600}
-CANDLE_LIMIT = 120
-MAX_SYMBOLS = 5
-ANALYSIS_SECONDS = 60
+GEMINI_MODEL = "gemini-3.1-flash-lite"
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/"
+    f"models/{GEMINI_MODEL}:generateContent"
+)
+
+# Identificador no adivinable para la ruta del webhook.
+WEBHOOK_PATH = base64.urlsafe_b64encode(
+    TELEGRAM_TOKEN.encode()
+).decode().rstrip("=")[:32]
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
-logger = logging.getLogger(__name__)
+log = logging.getLogger("quotex_bot")
 
-client = None
-analysis_lock = asyncio.Lock()
+# ============================================================
+# PARES OTC
+# ============================================================
+
+OTC_PAIRS = [
+    "EUR/USD OTC",
+    "GBP/USD OTC",
+    "USD/JPY OTC",
+    "AUD/USD OTC",
+    "USD/CAD OTC",
+    "USD/CHF OTC",
+    "NZD/USD OTC",
+    "EUR/GBP OTC",
+    "EUR/JPY OTC",
+    "GBP/JPY OTC",
+    "AUD/JPY OTC",
+    "EUR/AUD OTC",
+    "GBP/AUD OTC",
+    "AUD/CAD OTC",
+    "CAD/JPY OTC",
+    "CHF/JPY OTC",
+    "EUR/CHF OTC",
+    "GBP/CHF OTC",
+]
+
+TIMEFRAMES = ["M1", "M5", "M10"]
+
+# Ajustes por temporalidad.
+# Los periodos se aplican a las velas de la captura.
+PROFILES = {
+    "M1": {
+        "ema_fast": 8,
+        "ema_slow": 21,
+        "rsi": 9,
+        "atr": 9,
+        "stoch": 9,
+    },
+    "M5": {
+        "ema_fast": 9,
+        "ema_slow": 21,
+        "rsi": 14,
+        "atr": 14,
+        "stoch": 14,
+    },
+    "M10": {
+        "ema_fast": 12,
+        "ema_slow": 26,
+        "rsi": 14,
+        "atr": 14,
+        "stoch": 14,
+    },
+}
+
+ANALYSIS_TIMEOUT = 14
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+# ============================================================
+# MENSAJES Y TECLADOS
+# ============================================================
+
+def pair_keyboard():
+    rows = []
+    for i in range(0, len(OTC_PAIRS), 2):
+        row = [
+            InlineKeyboardButton(
+                OTC_PAIRS[i],
+                callback_data=f"PAIR|{OTC_PAIRS[i]}",
+            )
+        ]
+        if i + 1 < len(OTC_PAIRS):
+            row.append(
+                InlineKeyboardButton(
+                    OTC_PAIRS[i + 1],
+                    callback_data=f"PAIR|{OTC_PAIRS[i + 1]}",
+                )
+            )
+        rows.append(row)
+
+    rows.append([
+        InlineKeyboardButton("Cancelar", callback_data="CANCEL")
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
-# ==================================================
-# OTCHARTS
-# ==================================================
-
-def get_client():
-    global client
-    if client is None:
-        if not OTCHARTS_KEY:
-            raise RuntimeError("Falta OTCHARTS_API_KEY")
-        client = Client()
-    return client
-
-
-def field(item, name, default=None):
-    if isinstance(item, dict):
-        return item.get(name, default)
-    return getattr(item, name, default)
+def timeframe_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("M1", callback_data="TF|M1"),
+            InlineKeyboardButton("M5", callback_data="TF|M5"),
+            InlineKeyboardButton("M10", callback_data="TF|M10"),
+        ],
+        [
+            InlineKeyboardButton("Cancelar", callback_data="CANCEL")
+        ],
+    ])
 
 
-def get_usage():
-    return get_client().usage()
-
-
-def get_symbols():
-    return get_client().symbols(VENUE)
-
-
-def get_candles(symbol, timeframe):
-    return get_client().candles(
-        VENUE,
-        symbol,
-        tf=TIMEFRAMES[timeframe],
-        limit=CANDLE_LIMIT,
-    )
-
-
-# ==================================================
-# INDICADORES TECNICOS
-# ==================================================
+# ============================================================
+# FUNCIONES MATEMATICAS
+# ============================================================
 
 def ema(values, period):
     if len(values) < period:
         return None
 
+    alpha = 2.0 / (period + 1.0)
     result = sum(values[:period]) / period
-    multiplier = 2 / (period + 1)
 
     for value in values[period:]:
-        result = (
-            value * multiplier
-            + result * (1 - multiplier)
-        )
+        result = alpha * value + (1.0 - alpha) * result
 
     return result
 
 
-def rsi(values, period=14):
+def rsi(values, period):
     if len(values) <= period:
         return None
 
@@ -105,585 +176,963 @@ def rsi(values, period=14):
         for i in range(1, len(values))
     ]
 
-    gains = [max(x, 0) for x in changes]
-    losses = [max(-x, 0) for x in changes]
+    gains = [max(x, 0.0) for x in changes]
+    losses = [max(-x, 0.0) for x in changes]
 
-    avg_gain = sum(gains[-period:]) / period
-    avg_loss = sum(losses[-period:]) / period
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+
+    for i in range(period, len(changes)):
+        avg_gain = (
+            avg_gain * (period - 1) + gains[i]
+        ) / period
+        avg_loss = (
+            avg_loss * (period - 1) + losses[i]
+        ) / period
 
     if avg_loss == 0:
         return 100.0
 
     rs = avg_gain / avg_loss
-    return 100 - (100 / (1 + rs))
+    return 100.0 - (100.0 / (1.0 + rs))
 
 
-def macd(values):
-    fast = ema(values, 12)
-    slow = ema(values, 26)
-
-    if fast is None or slow is None:
+def bollinger(values, period=20, deviations=2.0):
+    if len(values) < period:
         return None
 
-    return fast - slow
+    sample = values[-period:]
+    mean = sum(sample) / period
+    variance = sum((x - mean) ** 2 for x in sample) / period
+    std = variance ** 0.5
+
+    return {
+        "middle": mean,
+        "upper": mean + deviations * std,
+        "lower": mean - deviations * std,
+        "std": std,
+    }
 
 
-def analyze_candles(candles):
-    closes = []
-
-    for candle in candles:
-        try:
-            closes.append(float(field(candle, "close")))
-        except (TypeError, ValueError):
-            continue
-
-    if len(closes) < 35:
+def atr(bars, period):
+    if len(bars) <= period:
         return None
 
-    score = 0
-    reasons = []
+    ranges = []
+    for i in range(1, len(bars)):
+        current = bars[i]
+        previous_close = bars[i - 1]["close"]
 
-    ema9 = ema(closes, 9)
-    ema21 = ema(closes, 21)
-    current_rsi = rsi(closes)
-    current_macd = macd(closes)
+        tr = max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous_close),
+            abs(current["low"] - previous_close),
+        )
+        ranges.append(tr)
 
-    # Tendencia EMA
-    if ema9 > ema21:
-        score += 1
-        reasons.append("EMA alcista")
-    elif ema9 < ema21:
-        score -= 1
-        reasons.append("EMA bajista")
+    if len(ranges) < period:
+        return None
 
-    # RSI
-    if current_rsi is not None:
-        if 50 < current_rsi < 70:
-            score += 1
-            reasons.append("RSI alcista")
-        elif 30 < current_rsi < 50:
-            score -= 1
-            reasons.append("RSI bajista")
+    value = sum(ranges[:period]) / period
+    for item in ranges[period:]:
+        value = (value * (period - 1) + item) / period
 
-    # MACD
-    if current_macd is not None:
-        if current_macd > 0:
-            score += 1
-            reasons.append("MACD positivo")
-        elif current_macd < 0:
-            score -= 1
-            reasons.append("MACD negativo")
-
-    # Momentum de precio
-    if closes[-1] > closes[-2] > closes[-3]:
-        score += 1
-        reasons.append("Momentum alcista")
-    elif closes[-1] < closes[-2] < closes[-3]:
-        score -= 1
-        reasons.append("Momentum bajista")
-
-    # Estructura de máximos y mínimos
-    if closes[-1] > closes[-5]:
-        score += 1
-        reasons.append("Precio sobre nivel anterior")
-    elif closes[-1] < closes[-5]:
-        score -= 1
-        reasons.append("Precio bajo nivel anterior")
-
-    return {
-        "score": score,
-        "rsi": current_rsi,
-        "price": closes[-1],
-        "reasons": reasons,
-    }
+    return value
 
 
-# ==================================================
-# ANALISIS DE CADA PAREJA
-# ==================================================
+def stochastic(bars, period):
+    if len(bars) < period:
+        return None
 
-async def analyze_asset(symbol):
-    tasks = {
-        tf: asyncio.to_thread(get_candles, symbol, tf)
-        for tf in TIMEFRAMES
-    }
+    sample = bars[-period:]
+    highest = max(x["high"] for x in sample)
+    lowest = min(x["low"] for x in sample)
+    close = bars[-1]["close"]
 
-    responses = await asyncio.gather(
-        *tasks.values(),
-        return_exceptions=True,
+    if highest == lowest:
+        return 50.0
+
+    return 100.0 * (close - lowest) / (highest - lowest)
+
+
+def linear_slope(values, period=10):
+    if len(values) < period:
+        return None
+
+    sample = values[-period:]
+    n = len(sample)
+    x_mean = (n - 1) / 2
+    y_mean = sum(sample) / n
+
+    numerator = sum(
+        (i - x_mean) * (value - y_mean)
+        for i, value in enumerate(sample)
+    )
+    denominator = sum(
+        (i - x_mean) ** 2 for i in range(n)
     )
 
-    results = {}
+    if denominator == 0:
+        return 0.0
 
-    for tf, response in zip(tasks.keys(), responses):
-        if isinstance(response, Exception):
-            logger.warning(
-                "Error en %s %s: %s",
-                symbol,
-                tf,
-                response,
-            )
-            return None
+    return numerator / denominator
 
-        result = analyze_candles(response)
 
-        if result is None:
-            return None
+def calculate_indicators(bars, timeframe):
+    profile = PROFILES[timeframe]
+    closes = [x["close"] for x in bars]
 
-        results[tf] = result
+    fast = ema(closes, profile["ema_fast"])
+    slow = ema(closes, profile["ema_slow"])
+    rsi_value = rsi(closes, profile["rsi"])
+    atr_value = atr(bars, profile["atr"])
+    stoch_value = stochastic(bars, profile["stoch"])
+    bands = bollinger(closes, 20, 2.0)
 
-    weighted_score = (
-        results["M10"]["score"] * 3
-        + results["M5"]["score"] * 2
-        + results["M1"]["score"]
-    )
+    macd_fast = ema(closes, 12)
+    macd_slow = ema(closes, 26)
 
-    direction = None
+    macd_line = None
+    macd_signal = None
+    macd_hist = None
 
-    if weighted_score >= 5 and results["M10"]["score"] >= 1:
-        direction = "CALL 🟢"
-    elif weighted_score <= -5 and results["M10"]["score"] <= -1:
-        direction = "PUT 🔴"
+    if macd_fast is not None and macd_slow is not None:
+        macd_line = macd_fast - macd_slow
+
+        # Serie MACD aproximada para la señal.
+        macd_series = []
+        for i in range(26, len(closes) + 1):
+            f = ema(closes[:i], 12)
+            s = ema(closes[:i], 26)
+            if f is not None and s is not None:
+                macd_series.append(f - s)
+
+        if len(macd_series) >= 9:
+            macd_signal = ema(macd_series, 9)
+            macd_hist = macd_line - macd_signal
+
+    slope = linear_slope(closes, 10)
+
+    last = bars[-1]
+    candle_range = max(last["high"] - last["low"], 0.000001)
+    body = last["close"] - last["open"]
+    upper_wick = last["high"] - max(last["open"], last["close"])
+    lower_wick = min(last["open"], last["close"]) - last["low"]
 
     return {
-        "symbol": symbol,
-        "score": weighted_score,
-        "direction": direction,
-        "results": results,
+        "ema_fast": fast,
+        "ema_slow": slow,
+        "rsi": rsi_value,
+        "atr": atr_value,
+        "stochastic": stoch_value,
+        "bollinger": bands,
+        "macd": macd_line,
+        "macd_signal": macd_signal,
+        "macd_histogram": macd_hist,
+        "slope": slope,
+        "last_body": body,
+        "last_range": candle_range,
+        "upper_wick": upper_wick,
+        "lower_wick": lower_wick,
+        "close": closes[-1],
     }
 
 
-# ==================================================
-# ESCANEO DE INSTRUMENTOS
-# ==================================================
+# ============================================================
+# ESTRATEGIAS Y BUSQUEDA ADAPTATIVA
+# ============================================================
 
-async def run_scan(progress):
-    try:
-        # usage() no consume consultas.
-        usage = await asyncio.to_thread(get_usage)
-        remaining = int(field(usage, "remaining", 0))
+def evaluate_strategies(bars, indicators):
+    closes = [x["close"] for x in bars]
+    last = bars[-1]
 
-        # symbols() consume una consulta.
-        if remaining < 4:
-            return {
-                "error": "No quedan consultas suficientes para analizar una pareja."
-            }
+    votes = []
+    details = []
 
-        instruments = await asyncio.to_thread(get_symbols)
+    def add(name, direction, strength):
+        if direction in (-1, 1) and strength > 0:
+            votes.append((direction, strength))
+            details.append(name)
 
-        available = []
+    fast = indicators["ema_fast"]
+    slow = indicators["ema_slow"]
+    rv = indicators["rsi"]
+    stoch = indicators["stochastic"]
+    bands = indicators["bollinger"]
+    macd_hist = indicators["macd_histogram"]
+    slope = indicators["slope"]
 
-        for item in instruments:
-            symbol = field(item, "symbol")
-            is_open = field(item, "open")
-            payout = field(item, "payout")
+    # 1. Tendencia EMA.
+    if fast is not None and slow is not None:
+        if fast > slow:
+            add("Cruce/tendencia EMA", 1, 1.0)
+        elif fast < slow:
+            add("Cruce/tendencia EMA", -1, 1.0)
 
-            if not symbol:
-                continue
+    # 2. RSI: reversión solo en extremos.
+    if rv is not None:
+        if rv <= 30:
+            add("RSI sobreventa", 1, 1.0)
+        elif rv >= 70:
+            add("RSI sobrecompra", -1, 1.0)
 
-            if not str(symbol).lower().endswith("_otc"):
-                continue
+    # 3. MACD.
+    if macd_hist is not None:
+        if macd_hist > 0:
+            add("Momentum MACD", 1, 0.9)
+        elif macd_hist < 0:
+            add("Momentum MACD", -1, 0.9)
 
-            # Solo instrumentos confirmados como abiertos.
-            if is_open is not True:
-                continue
+    # 4. Bandas de Bollinger.
+    if bands is not None:
+        if last["close"] < bands["lower"]:
+            add("Bollinger inferior", 1, 0.8)
+        elif last["close"] > bands["upper"]:
+            add("Bollinger superior", -1, 0.8)
 
-            available.append({
-                "symbol": str(symbol),
-                "payout": payout,
-            })
+    # 5. Estocástico.
+    if stoch is not None:
+        if stoch < 20:
+            add("Estocástico bajo", 1, 0.8)
+        elif stoch > 80:
+            add("Estocástico alto", -1, 0.8)
 
-        if not available:
-            return {
-                "error": "OTCharts no encontró parejas OTC abiertas para operar."
-            }
+    # 6. Regresión lineal / momentum.
+    if slope is not None:
+        if slope > 0:
+            add("Pendiente matemática", 1, 0.8)
+        elif slope < 0:
+            add("Pendiente matemática", -1, 0.8)
 
-        # En caso de que OTCharts proporcione payout,
-        # ordenar por el mayor. Si no, no inventarlo.
-        if all(
-            isinstance(item["payout"], (int, float))
-            for item in available
-        ):
-            available.sort(
-                key=lambda item: item["payout"],
-                reverse=True,
-            )
+    # 7. Ruptura del rango previo.
+    if len(bars) >= 12:
+        previous = bars[-11:-1]
+        previous_high = max(x["high"] for x in previous)
+        previous_low = min(x["low"] for x in previous)
 
-        # Una consulta para symbols y tres por pareja.
-        max_assets = min(
-            MAX_SYMBOLS,
-            (remaining - 1) // 3,
-            len(available),
-        )
+        if last["close"] > previous_high:
+            add("Ruptura de máximo", 1, 1.0)
+        elif last["close"] < previous_low:
+            add("Ruptura de mínimo", -1, 1.0)
 
-        selected = available[:max_assets]
-        results = []
+    # 8. Vela y mechas.
+    candle_range = indicators["last_range"]
+    body_ratio = abs(indicators["last_body"]) / candle_range
 
-        for index, item in enumerate(selected, start=1):
-            symbol = item["symbol"]
+    if body_ratio > 0.65:
+        direction = 1 if indicators["last_body"] > 0 else -1
+        add("Vela de impulso", direction, 0.7)
 
-            progress["pair"] = symbol
-            progress["position"] = index
-            progress["total"] = len(selected)
-            progress["phase"] = "Consultando M1, M5 y M10"
+    if indicators["lower_wick"] / candle_range > 0.55:
+        add("Rechazo de mínimos", 1, 0.7)
 
-            result = await analyze_asset(symbol)
+    if indicators["upper_wick"] / candle_range > 0.55:
+        add("Rechazo de máximos", -1, 0.7)
 
-            if result:
-                result["payout"] = item["payout"]
-                results.append(result)
+    # Búsqueda adaptativa: prueba umbrales alternativos
+    # de RSI y distintas combinaciones EMA.
+    adaptive_tests = []
 
-        candidates = [
-            item for item in results
-            if item["direction"] is not None
-        ]
+    for low, high in [(25, 75), (30, 70), (35, 65)]:
+        if rv is not None:
+            if rv <= low:
+                adaptive_tests.append((1, 0.65))
+            elif rv >= high:
+                adaptive_tests.append((-1, 0.65))
 
-        candidates.sort(
-            key=lambda item: abs(item["score"]),
-            reverse=True,
-        )
+    for fast_period, slow_period in [
+        (5, 13), (8, 21), (9, 26), (12, 30)
+    ]:
+        ef = ema(closes, fast_period)
+        es = ema(closes, slow_period)
+        if ef is not None and es is not None:
+            if ef > es:
+                adaptive_tests.append((1, 0.55))
+            elif ef < es:
+                adaptive_tests.append((-1, 0.55))
 
-        progress["phase"] = "Análisis de datos completado"
+    for direction, strength in adaptive_tests:
+        votes.append((direction, strength))
 
+    total_weight = sum(weight for _, weight in votes)
+
+    if total_weight <= 0:
         return {
-            "scanned": len(selected),
-            "results": results,
-            "candidates": candidates,
+            "direction": 0,
+            "consensus": 0,
+            "strategies": details,
+            "buy_weight": 0,
+            "sell_weight": 0,
         }
 
-    except Exception as error:
-        logger.exception("Error de OTCharts")
-        return {"error": str(error)}
+    buy_weight = sum(
+        weight for direction, weight in votes if direction == 1
+    )
+    sell_weight = sum(
+        weight for direction, weight in votes if direction == -1
+    )
+
+    if buy_weight > sell_weight:
+        direction = 1
+        consensus = 100 * buy_weight / total_weight
+    elif sell_weight > buy_weight:
+        direction = -1
+        consensus = 100 * sell_weight / total_weight
+    else:
+        direction = 0
+        consensus = 50
+
+    return {
+        "direction": direction,
+        "consensus": round(consensus),
+        "strategies": details,
+        "buy_weight": round(buy_weight, 2),
+        "sell_weight": round(sell_weight, 2),
+    }
 
 
-# ==================================================
+# ============================================================
+# GEMINI: LECTURA VISUAL DE LA CAPTURA
+# ============================================================
+
+ANALYSIS_PROMPT = """
+Eres un analista visual de gráficos financieros. Analiza la captura
+de Quotex que recibes.
+
+Par seleccionado: {pair}
+Temporalidad seleccionada: {timeframe}
+
+La captura se envía aproximadamente 20 segundos antes del cierre
+de la vela actual. El objetivo es evaluar la posible dirección de
+la SIGUIENTE vela, no la vela que ya está abierta.
+
+Extrae las últimas velas que se vean completas, preferiblemente
+30 o más. Devuelve sus valores OHLC ESTIMADOS en una escala visual
+relativa de 0 a 100, donde 100 es la zona más alta del gráfico y
+0 la más baja. No inventes velas que no se vean. Ordena las velas
+de la más antigua a la más reciente.
+
+IMPORTANTE:
+- Los OHLC extraídos de una imagen son aproximaciones visuales,
+  no precios históricos exactos.
+- Si no puedes leer al menos 20 velas con claridad, devuelve
+  visual_quality como "insufficient".
+- No inventes indicadores que no sean visibles.
+- Examina tendencia, soportes, resistencias, acción del precio,
+  patrones, mechas, impulso, consolidación, rupturas, retesteos,
+  posibles falsas rupturas, divergencias visibles y volatilidad.
+- Identifica si el gráfico está borroso, cortado o con poca
+  información.
+- Si aparece un temporizador visible, intenta leer los segundos
+  restantes. Si no aparece, usa null.
+- No prometas aciertos ni inventes probabilidades.
+- No fuerces una dirección.
+
+Devuelve ÚNICAMENTE JSON válido con esta estructura:
+
+{{
+  "visual_quality": "good",
+  "bars": [
+    {{"open": 50, "high": 55, "low": 48, "close": 53}}
+  ],
+  "chart_timer_seconds": null,
+  "visible_indicators": ["RSI", "EMA"],
+  "market_structure": "descripción breve",
+  "price_action": "descripción breve",
+  "support_resistance": "descripción breve",
+  "candle_patterns": "descripción breve",
+  "volatility": "low, medium o high",
+  "visual_opinion": "bullish, bearish o neutral",
+  "visual_notes": "observaciones y limitaciones"
+}}
+"""
+
+
+def extract_json(text):
+    text = text.strip()
+
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?", "", text).strip()
+        text = re.sub(r"```$", "", text).strip()
+
+    start = text.find("{")
+    end = text.rfind("}")
+
+    if start < 0 or end <= start:
+        raise ValueError("Gemini no devolvió JSON válido.")
+
+    return json.loads(text[start:end + 1])
+
+
+def gemini_image_analysis(image_bytes, mime_type, pair, timeframe):
+    prompt = ANALYSIS_PROMPT.format(
+        pair=pair,
+        timeframe=timeframe,
+    )
+
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {
+                    "inline_data": {
+                        "mime_type": mime_type,
+                        "data": base64.b64encode(
+                            image_bytes
+                        ).decode("ascii"),
+                    }
+                },
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 3500,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    request = Request(
+        GEMINI_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_API_KEY,
+        },
+        method="POST",
+    )
+
+    with urlopen(request, timeout=12) as response:
+        raw = response.read()
+
+    data = json.loads(raw.decode("utf-8"))
+
+    candidates = data.get("candidates", [])
+    if not candidates:
+        raise ValueError("Gemini no devolvió un análisis.")
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    text_parts = [
+        part.get("text", "")
+        for part in parts
+        if part.get("text")
+    ]
+
+    if not text_parts:
+        raise ValueError("La respuesta de Gemini llegó vacía.")
+
+    return extract_json("\n".join(text_parts))
+
+
+# ============================================================
+# VALIDACION DE VELAS EXTRAIDAS
+# ============================================================
+
+def validate_bars(raw_bars):
+    if not isinstance(raw_bars, list):
+        return []
+
+    result = []
+
+    for item in raw_bars:
+        if not isinstance(item, dict):
+            continue
+
+        try:
+            bar = {
+                "open": float(item["open"]),
+                "high": float(item["high"]),
+                "low": float(item["low"]),
+                "close": float(item["close"]),
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        values = list(bar.values())
+        if not all(0 <= x <= 100 for x in values):
+            continue
+
+        if bar["high"] < max(bar["open"], bar["close"]):
+            continue
+
+        if bar["low"] > min(bar["open"], bar["close"]):
+            continue
+
+        if bar["high"] < bar["low"]:
+            continue
+
+        result.append(bar)
+
+    return result
+
+
+# ============================================================
+# ANALISIS COMPLETO
+# ============================================================
+
+def make_final_analysis(visual, pair, timeframe):
+    bars = validate_bars(visual.get("bars", []))
+
+    if visual.get("visual_quality") != "good":
+        return {
+            "signal": "SIN ENTRADA",
+            "reason": "La calidad visual de la captura no es suficiente.",
+            "consensus": 0,
+            "bars_count": len(bars),
+        }
+
+    if len(bars) < 20:
+        return {
+            "signal": "SIN ENTRADA",
+            "reason": (
+                "No se pudieron leer al menos 20 velas completas "
+                "para calcular los indicadores."
+            ),
+            "consensus": 0,
+            "bars_count": len(bars),
+        }
+
+    indicators = calculate_indicators(bars, timeframe)
+    strategy_result = evaluate_strategies(bars, indicators)
+
+    direction = strategy_result["direction"]
+    consensus = strategy_result["consensus"]
+
+    visual_opinion = str(
+        visual.get("visual_opinion", "neutral")
+    ).lower()
+
+    visual_direction = {
+        "bullish": 1,
+        "bearish": -1,
+    }.get(visual_opinion, 0)
+
+    # La opinión visual no puede anular los cálculos.
+    # Si contradice la mayoría, se reduce la confianza de consenso.
+    if visual_direction and direction and visual_direction != direction:
+        consensus = max(0, consensus - 15)
+
+    # Exigir consenso y evidencia mínima.
+    if direction == 0 or consensus < 65:
+        signal = "SIN ENTRADA"
+    elif direction == 1:
+        signal = "CALL"
+    else:
+        signal = "PUT"
+
+    # No presentar el consenso como probabilidad de ganar.
+    return {
+        "signal": signal,
+        "consensus": consensus,
+        "bars_count": len(bars),
+        "strategies": strategy_result["strategies"],
+        "indicators": indicators,
+        "visual": visual,
+        "buy_weight": strategy_result["buy_weight"],
+        "sell_weight": strategy_result["sell_weight"],
+    }
+
+
+def format_result(result, pair, timeframe, elapsed):
+    if result["signal"] == "SIN ENTRADA":
+        return (
+            "⚠️ SIN ENTRADA\n\n"
+            f"Par: {pair}\n"
+            f"Temporalidad: {timeframe}\n"
+            f"Velas utilizables: {result.get('bars_count', 0)}\n\n"
+            f"Motivo: {result.get('reason', 'Las estrategias no coinciden suficientemente.')}\n\n"
+            "No se fuerza una operación."
+        )
+
+    indicators = result["indicators"]
+    visual = result["visual"]
+
+    direction_text = (
+        "🟢 CALL / SUBE"
+        if result["signal"] == "CALL"
+        else "🔴 PUT / BAJA"
+    )
+
+    strategies = result.get("strategies", [])
+    strategy_text = ", ".join(strategies[:8]) or "Sin confirmaciones"
+
+    rsi_value = indicators.get("rsi")
+    rsi_text = (
+        f"{rsi_value:.1f}" if rsi_value is not None else "No disponible"
+    )
+
+    ema_fast = indicators.get("ema_fast")
+    ema_slow = indicators.get("ema_slow")
+
+    ema_text = (
+        f"{ema_fast:.2f} / {ema_slow:.2f}"
+        if ema_fast is not None and ema_slow is not None
+        else "No disponible"
+    )
+
+    macd_value = indicators.get("macd_histogram")
+    macd_text = (
+        f"{macd_value:.4f}"
+        if macd_value is not None
+        else "No disponible"
+    )
+
+    return (
+        f"{direction_text}\n\n"
+        f"Par: {pair}\n"
+        f"Temporalidad: {timeframe}\n"
+        f"Consenso de estrategias: {result['consensus']}%\n"
+        f"Tiempo de análisis: {elapsed:.1f} segundos\n\n"
+        "📐 ANÁLISIS MATEMÁTICO\n"
+        f"RSI: {rsi_text}\n"
+        f"EMA rápida/lenta: {ema_text}\n"
+        f"MACD histograma: {macd_text}\n"
+        f"Pendiente: {indicators.get('slope')}\n"
+        f"ATR estimado: {indicators.get('atr')}\n"
+        f"Estocástico: {indicators.get('stochastic')}\n\n"
+        "🧠 ESTRATEGIAS QUE COINCIDEN\n"
+        f"{strategy_text}\n\n"
+        "👁️ LECTURA VISUAL\n"
+        f"{visual.get('market_structure', 'No disponible')}\n"
+        f"{visual.get('price_action', 'No disponible')}\n\n"
+        "⚠️ El consenso es una medida de coincidencia entre "
+        "métodos, NO una probabilidad comprobada de ganar. "
+        "Los valores OHLC se estiman desde la imagen."
+    )
+
+
+# ============================================================
 # COMANDOS TELEGRAM
-# ==================================================
+# ============================================================
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🤖 BOT QUOTEX OTC M10\n\n"
-        "Proveedor de datos: OTCharts\n"
-        "Períodos: M1, M5 y M10\n\n"
+        "🤖 BOT QUOTEX OTC CON GEMINI\n\n"
+        "Usa /analizar para comenzar.\n"
+        "Primero elegirás el par OTC, después la temporalidad "
+        "y finalmente enviarás la captura del gráfico.\n\n"
         "Comandos:\n"
-        "/analizar - Análisis de 60 segundos\n"
-        "/estado - Estado y consultas disponibles\n\n"
-        "El bot genera señales informativas. "
-        "No ejecuta operaciones."
+        "/analizar - iniciar análisis\n"
+        "/cancelar - cancelar selección\n"
+        "/estado - ver selección actual"
+    )
+
+
+async def analizar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    context.user_data["stage"] = "pair"
+
+    await update.message.reply_text(
+        "1️⃣ ELIGE EL PAR OTC:",
+        reply_markup=pair_keyboard(),
+    )
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text(
+        "Proceso cancelado. Cuando quieras, escribe /analizar."
     )
 
 
 async def estado_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        usage = await asyncio.to_thread(get_usage)
+    pair = context.user_data.get("pair", "No seleccionado")
+    timeframe = context.user_data.get("timeframe", "No seleccionada")
+    stage = context.user_data.get("stage", "Sin proceso")
 
-        used = field(usage, "used", "No disponible")
-        quota = field(usage, "quota", "No disponible")
-        remaining = field(usage, "remaining", "No disponible")
-        quota_per = field(usage, "quota_per", "No disponible")
-
-        await update.message.reply_text(
-            "🟢 ESTADO DEL BOT\n\n"
-            "Proveedor: OTCharts\n"
-            "Mercado: Quotex\n"
-            f"Consultas usadas: {used}\n"
-            f"Consultas disponibles: {remaining}\n"
-            f"Límite: {quota}\n"
-            f"Período: {quota_per}"
-        )
-
-    except Exception as error:
-        logger.exception("Error en /estado")
-        await update.message.reply_text(
-            f"⚠️ No se pudo consultar OTCharts: {error}"
-        )
+    await update.message.reply_text(
+        f"Estado: {stage}\nPar: {pair}\nTemporalidad: {timeframe}"
+    )
 
 
-async def analizar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if analysis_lock.locked():
-        await update.message.reply_text(
-            "⏳ Ya hay un análisis en curso. Espera a que termine."
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data or ""
+
+    if data == "CANCEL":
+        context.user_data.clear()
+        await query.edit_message_text(
+            "Proceso cancelado. Escribe /analizar para comenzar otra vez."
         )
         return
 
-    async with analysis_lock:
-        progress = {
-            "pair": "Preparando instrumentos",
-            "position": 0,
-            "total": 0,
-            "phase": "Conectando con OTCharts",
-        }
+    if data.startswith("PAIR|"):
+        pair = data.split("|", 1)[1]
 
-        status = await update.message.reply_text(
-            "🔎 INICIANDO ANÁLISIS OTC\n"
-            "⏱️ Tiempo: 60 segundos"
+        if pair not in OTC_PAIRS:
+            await query.edit_message_text("Par no válido. Escribe /analizar.")
+            return
+
+        context.user_data["pair"] = pair
+        context.user_data["stage"] = "timeframe"
+
+        await query.edit_message_text(
+            f"Par seleccionado: {pair}\n\n"
+            "2️⃣ AHORA ELIGE LA TEMPORALIDAD:",
+            reply_markup=timeframe_keyboard(),
+        )
+        return
+
+    if data.startswith("TF|"):
+        timeframe = data.split("|", 1)[1]
+
+        if timeframe not in TIMEFRAMES:
+            await query.edit_message_text(
+                "Temporalidad no válida. Escribe /analizar."
+            )
+            return
+
+        if not context.user_data.get("pair"):
+            await query.edit_message_text(
+                "Primero debes elegir el par. Escribe /analizar."
+            )
+            return
+
+        context.user_data["timeframe"] = timeframe
+        context.user_data["stage"] = "photo"
+
+        pair = context.user_data["pair"]
+
+        await query.edit_message_text(
+            f"Par: {pair}\n"
+            f"Temporalidad: {timeframe}\n\n"
+            "3️⃣ ENVÍA LA CAPTURA DE QUOTEX.\n\n"
+            "Envíala aproximadamente 20 segundos antes "
+            "del cierre de la vela actual.\n"
+            "Procura que se vean al menos 20 velas completas, "
+            "el nombre del par y los indicadores que tengas "
+            "activados.\n\n"
+            "Cuando llegue la imagen, comenzará el análisis."
         )
 
-        start_time = time.monotonic()
-        scan_task = asyncio.create_task(run_scan(progress))
 
-        # El análisis dura 60 segundos exactos desde el inicio.
-        for remaining in range(55, -1, -5):
-            await asyncio.sleep(5)
+# ============================================================
+# RECEPCION DE CAPTURAS
+# ============================================================
 
-            elapsed = int(time.monotonic() - start_time)
-            pair = progress["pair"]
-
-            if progress["total"]:
-                pair_line = (
-                    f"Pareja: {pair}\n"
-                    f"Progreso: {progress['position']}/"
-                    f"{progress['total']}\n"
-                )
-            else:
-                pair_line = f"Estado: {pair}\n"
-
-            if scan_task.done():
-                phase = "Datos recibidos; esperando el cierre del análisis"
-            else:
-                phase = progress["phase"]
-
-            try:
-                await status.edit_text(
-                    "🔎 ANALIZANDO QUOTEX OTC\n\n"
-                    f"⏱️ Tiempo restante: {remaining} segundos\n"
-                    f"{pair_line}"
-                    f"📊 {phase}\n"
-                    "Períodos: M1 · M5 · M10"
-                )
-            except Exception:
-                logger.warning("No se pudo actualizar el contador")
-
-        if not scan_task.done():
-            scan_task.cancel()
-
-            await status.edit_text(
-                "⚠️ El análisis superó los 60 segundos.\n\n"
-                "No se generó ninguna señal porque los datos "
-                "no llegaron a tiempo."
-            )
-            return
-
-        try:
-            report = scan_task.result()
-        except Exception as error:
-            logger.exception("Error finalizando análisis")
-            await status.edit_text(
-                f"⚠️ Error al finalizar el análisis: {error}"
-            )
-            return
-
-        if report.get("error"):
-            await status.edit_text(
-                "⚠️ NO SE PUDO COMPLETAR EL ANÁLISIS\n\n"
-                f"{report['error']}\n\n"
-                "No se inventaron datos ni señales."
-            )
-            return
-
-        candidates = report["candidates"]
-
-        if not candidates:
-            await status.edit_text(
-                "📊 ANÁLISIS TERMINADO\n\n"
-                f"Parejas analizadas: {report['scanned']}\n"
-                "Períodos: M1 · M5 · M10\n\n"
-                "⚪ SIN SEÑAL CONFIRMADA\n\n"
-                "Los indicadores no mostraron suficiente "
-                "confluencia. No se recomienda forzar una entrada."
-            )
-            return
-
-        best = candidates[0]
-        data = best["results"]
-
-        message = (
-            "📊 SEÑAL TÉCNICA DETECTADA\n\n"
-            f"💱 Pareja: {best['symbol']}\n"
-            f"📍 Dirección: {best['direction']}\n"
-            "⏱️ Período principal: M10\n"
-            f"📈 Puntuación técnica: {abs(best['score'])}/18\n"
+async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("stage") != "photo":
+        await update.message.reply_text(
+            "Primero escribe /analizar, elige el par y la temporalidad."
         )
+        return
 
-        payout = best.get("payout")
+    pair = context.user_data.get("pair")
+    timeframe = context.user_data.get("timeframe")
 
-        if isinstance(payout, (int, float)):
-            message += f"💰 Payout informado: {payout}%\n"
-        else:
-            message += "💰 Payout: no disponible en tu plan\n"
-
-        message += "\nCONFIRMACIONES:\n"
-
-        for tf in ("M10", "M5", "M1"):
-            item = data[tf]
-            message += (
-                f"\n{tf}: puntuación {item['score']}\n"
-                f"RSI: {item['rsi']:.1f}\n"
-                f"Precio: {item['price']}\n"
-            )
-
-        message += (
-            "\n⚠️ Esta es una señal técnica informativa, "
-            "no una garantía de resultado.\n"
-            "Verifica el precio y la apertura de la pareja "
-            "en Quotex antes de decidir."
+    if not pair or not timeframe:
+        context.user_data.clear()
+        await update.message.reply_text(
+            "Falta seleccionar el par o la temporalidad. "
+            "Escribe /analizar."
         )
+        return
 
-        await status.edit_text(message)
+    photo = update.message.photo[-1]
+    start = time.monotonic()
 
-
-# ==================================================
-# SERVIDOR HTTP PARA RENDER
-# ==================================================
-
-async def http_reply(writer, status, body=""):
-    data = body.encode("utf-8")
-
-    header = (
-        f"HTTP/1.1 {status}\r\n"
-        "Content-Type: text/plain; charset=utf-8\r\n"
-        f"Content-Length: {len(data)}\r\n"
-        "Connection: close\r\n"
-        "\r\n"
+    status = await update.message.reply_text(
+        "🔎 Captura recibida.\n"
+        f"Par: {pair}\n"
+        f"Temporalidad: {timeframe}\n\n"
+        "Analizando estructura, velas, indicadores y estrategias..."
     )
 
-    writer.write(header.encode("utf-8") + data)
-    await writer.drain()
-    writer.close()
-
     try:
-        await writer.wait_closed()
-    except Exception:
-        pass
+        telegram_file = await context.bot.get_file(photo.file_id)
+        image_bytes = bytes(await telegram_file.download_as_bytearray())
 
+        if len(image_bytes) > MAX_IMAGE_BYTES:
+            raise ValueError("La imagen supera el tamaño permitido.")
 
-async def handle_http(reader, writer, application):
-    try:
-        raw_headers = await asyncio.wait_for(
-            reader.readuntil(b"\r\n\r\n"),
-            timeout=10,
+        # Las fotos de Telegram se entregan normalmente como JPEG.
+        mime_type = "image/jpeg"
+
+        remaining = ANALYSIS_TIMEOUT - (time.monotonic() - start)
+        if remaining <= 0:
+            raise TimeoutError("Se agotó el tiempo de análisis.")
+
+        visual = await asyncio.wait_for(
+            asyncio.to_thread(
+                gemini_image_analysis,
+                image_bytes,
+                mime_type,
+                pair,
+                timeframe,
+            ),
+            timeout=remaining,
         )
 
-        lines = raw_headers.decode("iso-8859-1").split("\r\n")
-        request = lines[0].split()
+        result = make_final_analysis(visual, pair, timeframe)
+        elapsed = time.monotonic() - start
 
-        if len(request) < 2:
-            await http_reply(writer, "400 Bad Request")
-            return
+        # No se presenta como señal oportuna si llegó demasiado tarde.
+        if elapsed > ANALYSIS_TIMEOUT:
+            raise TimeoutError("El análisis terminó fuera del límite.")
 
-        method, path = request[0], request[1]
-        headers = {}
+        text = format_result(result, pair, timeframe, elapsed)
 
-        for line in lines[1:]:
-            if ":" in line:
-                key, value = line.split(":", 1)
-                headers[key.strip().lower()] = value.strip()
+        await status.edit_text(text)
 
-        if method == "GET" and path in ("/", "/health"):
-            await http_reply(writer, "200 OK", "Bot activo")
-            return
+        context.user_data.clear()
 
-        if method != "POST" or path != "/telegram":
-            await http_reply(writer, "404 Not Found", "Not found")
-            return
-
-        secret = headers.get(
-            "x-telegram-bot-api-secret-token",
-            "",
+    except asyncio.TimeoutError:
+        await status.edit_text(
+            "⏱️ ANÁLISIS DEMORADO\n\n"
+            "Gemini no terminó dentro del tiempo previsto. "
+            "No enviaré una señal tardía para la siguiente vela.\n\n"
+            "Cuando estés listo, escribe /analizar y envía una "
+            "captura nueva."
         )
+        context.user_data.clear()
 
-        if secret != WEBHOOK_SECRET:
-            await http_reply(writer, "403 Forbidden", "Forbidden")
-            return
-
-        length = int(headers.get("content-length", "0"))
-
-        if length <= 0 or length > 1_000_000:
-            await http_reply(writer, "400 Bad Request", "Invalid body")
-            return
-
-        body = await asyncio.wait_for(
-            reader.readexactly(length),
-            timeout=15,
-        )
-
-        payload = json.loads(body.decode("utf-8"))
-
-        telegram_update = Update.de_json(
-            payload,
-            application.bot,
-        )
-
-        await application.process_update(telegram_update)
-
-        await http_reply(writer, "200 OK", "OK")
-
-    except Exception:
-        logger.exception("Error en el servidor HTTP")
-
+    except HTTPError as exc:
+        error_body = ""
         try:
-            await http_reply(
-                writer,
-                "500 Internal Server Error",
-                "Internal error",
-            )
+            error_body = exc.read().decode("utf-8")[:500]
         except Exception:
             pass
 
+        log.error("Gemini HTTP %s: %s", exc.code, error_body)
 
-# ==================================================
-# ARRANQUE
-# ==================================================
+        await status.edit_text(
+            "⚠️ GEMINI NO PUDO COMPLETAR EL ANÁLISIS.\n"
+            f"Error HTTP: {exc.code}\n\n"
+            "No se generó ninguna señal. Intenta nuevamente."
+        )
+        context.user_data.clear()
+
+    except (URLError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        log.exception("Error procesando captura")
+
+        await status.edit_text(
+            "⚠️ NO SE PUDO COMPLETAR EL ANÁLISIS.\n"
+            f"Detalle: {str(exc)[:350]}\n\n"
+            "No se inventaron datos ni señales."
+        )
+        context.user_data.clear()
+
+    except Exception:
+        log.exception("Error inesperado analizando captura")
+
+        await status.edit_text(
+            "⚠️ OCURRIÓ UN ERROR INESPERADO.\n"
+            "No se generó ninguna señal. Intenta nuevamente."
+        )
+        context.user_data.clear()
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("stage") == "photo":
+        await update.message.reply_text(
+            "Estoy esperando la captura del gráfico. "
+            "Envíala como foto, no como texto."
+        )
+
+
+# ============================================================
+# WEBHOOK DE TELEGRAM Y SERVIDOR RENDER
+# ============================================================
+
+async def telegram_webhook(request):
+    if WEBHOOK_SECRET:
+        received = request.headers.get(
+            "X-Telegram-Bot-Api-Secret-Token", ""
+        )
+        if received != WEBHOOK_SECRET:
+            raise web.HTTPUnauthorized()
+
+    try:
+        data = await request.json()
+        update = Update.de_json(data, application.bot)
+        await application.process_update(update)
+    except Exception:
+        log.exception("No se pudo procesar la actualización de Telegram")
+        raise web.HTTPBadRequest()
+
+    return web.Response(text="OK")
+
+
+async def health(request):
+    return web.json_response({
+        "status": "ok",
+        "service": "quotex-otc-gemini",
+        "model": GEMINI_MODEL,
+    })
+
+
+async def home(request):
+    return web.Response(text="Quotex OTC Gemini Bot is running.")
+
 
 async def main():
-    required = (
-        TOKEN,
-        OTCHARTS_KEY,
-        WEBHOOK_SECRET,
-        BASE_URL,
-    )
+    global application
 
-    if not all(required):
-        raise RuntimeError("Falta una variable de entorno obligatoria.")
+    if not BASE_URL:
+        raise RuntimeError(
+            "Falta RENDER_EXTERNAL_URL en el entorno de Render."
+        )
 
     application = (
         Application.builder()
-        .token(TOKEN)
+        .token(TELEGRAM_TOKEN)
         .build()
     )
 
     application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("estado", estado_command))
     application.add_handler(CommandHandler("analizar", analizar_command))
+    application.add_handler(CommandHandler("cancelar", cancel_command))
+    application.add_handler(CommandHandler("estado", estado_command))
+    application.add_handler(CallbackQueryHandler(callback_handler))
+    application.add_handler(
+        MessageHandler(filters.PHOTO, photo_handler)
+    )
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            text_handler,
+        )
+    )
 
     await application.initialize()
     await application.start()
 
+    webhook_url = f"{BASE_URL}/telegram/{WEBHOOK_PATH}"
+
     await application.bot.set_webhook(
-        url=f"{BASE_URL}/telegram",
-        secret_token=WEBHOOK_SECRET,
-        allowed_updates=["message"],
+        url=webhook_url,
+        secret_token=WEBHOOK_SECRET or None,
+        allowed_updates=["message", "callback_query"],
+        drop_pending_updates=True,
     )
 
-    server = await asyncio.start_server(
-        lambda reader, writer: handle_http(
-            reader,
-            writer,
-            application,
-        ),
+    server = web.Application(client_max_size=10 * 1024 * 1024)
+    server.router.add_get("/", home)
+    server.router.add_get("/health", health)
+    server.router.add_post(
+        f"/telegram/{WEBHOOK_PATH}",
+        telegram_webhook,
+    )
+
+    runner = web.AppRunner(server)
+    await runner.setup()
+
+    site = web.TCPSite(
+        runner,
         host="0.0.0.0",
         port=PORT,
     )
+    await site.start()
 
-    logger.info("Bot iniciado.")
-    logger.info("Servidor escuchando en puerto %s", PORT)
+    log.info("Bot iniciado.")
+    log.info("Webhook activo en %s", webhook_url)
+    log.info("Modelo Gemini: %s", GEMINI_MODEL)
 
     try:
-        async with server:
-            await server.serve_forever()
+        await asyncio.Event().wait()
     finally:
-        server.close()
-        await server.wait_closed()
+        await runner.cleanup()
         await application.stop()
         await application.shutdown()
 
