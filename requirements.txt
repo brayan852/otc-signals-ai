@@ -1,4 +1,3 @@
 
- 
 python-telegram-bot==21.11.1
 otcharts==0.4.0
