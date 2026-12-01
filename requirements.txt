@@ -1,4 +1,3 @@
 
- 
 python-telegram-bot==21.11.1
-otcharts==0.7.0
+aiohttp==3.11.18
