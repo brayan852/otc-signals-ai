@@ -1,3 +1,4 @@
+
 import asyncio
 import json
 import logging
@@ -12,17 +13,16 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
 )
-
 from pyquotex.stable_api import Quotex
 
 
-# ================= CONFIGURACIÓN =================
+# =============== CONFIGURACIÓN ===============
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 QX_EMAIL = os.environ["QUOTEX_EMAIL"]
 QX_PASSWORD = os.environ["QUOTEX_PASSWORD"]
-
 WEBHOOK_SECRET = os.environ["TELEGRAM_WEBHOOK_SECRET"]
+
 BASE_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
 
@@ -32,15 +32,13 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
-
 log = logging.getLogger("quotex_bot")
 
 app = Application.builder().token(TOKEN).updater(None).build()
-
 analysis_lock = asyncio.Lock()
 
 
-# ================= INDICADORES =================
+# =============== INDICADORES ===============
 
 def ema(values, period):
     if len(values) < period:
@@ -50,9 +48,7 @@ def ema(values, period):
     result = sum(values[:period]) / period
 
     for value in values[period:]:
-        result = (value * multiplier) + (
-            result * (1 - multiplier)
-        )
+        result = value * multiplier + result * (1 - multiplier)
 
     return result
 
@@ -66,16 +62,17 @@ def rsi(values, period=14):
         for i in range(1, len(values))
     ]
 
-    gains = [max(x, 0) for x in changes[-period:]]
-    losses = [abs(min(x, 0)) for x in changes[-period:]]
+    recent = changes[-period:]
+    gains = [max(x, 0) for x in recent]
+    losses = [abs(min(x, 0)) for x in recent]
 
-    average_gain = sum(gains) / period
-    average_loss = sum(losses) / period
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
 
-    if average_loss == 0:
+    if avg_loss == 0:
         return 100.0
 
-    rs = average_gain / average_loss
+    rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
 
 
@@ -93,7 +90,7 @@ def macd_direction(values):
 
 
 def analyze_candles(candles):
-    if not candles or len(candles) < 35:
+    if not isinstance(candles, list) or len(candles) < 36:
         return None
 
     try:
@@ -102,18 +99,15 @@ def analyze_candles(candles):
             for candle in candles
         ]
 
-        # Evitar usar la última vela, que podría estar formándose.
+        # Excluir la última vela, que puede estar abierta.
         closes = closes[:-1]
-
-        if len(closes) < 35:
-            return None
 
         fast = ema(closes, 9)
         slow = ema(closes, 21)
         momentum = rsi(closes)
         macd = macd_direction(closes)
 
-        if None in (fast, slow, momentum, macd):
+        if any(x is None for x in (fast, slow, momentum, macd)):
             return None
 
         if fast > slow and momentum > 52 and macd == "CALL":
@@ -128,7 +122,7 @@ def analyze_candles(candles):
         return None
 
 
-# ================= QUOTEX =================
+# =============== CONEXIÓN QUOTEX ===============
 
 async def connect_quotex():
     client = Quotex(
@@ -138,7 +132,7 @@ async def connect_quotex():
         lang="es",
     )
 
-    # Cuenta demo.
+    # Configurar demo ANTES de conectar.
     client.account_is_demo = 1
 
     connected, reason = await client.connect()
@@ -154,17 +148,17 @@ async def get_otc_assets(client):
     assets_data = await client.get_all_assets()
 
     if not isinstance(assets_data, dict):
-        raise RuntimeError("La lista de activos no tiene el formato esperado")
+        raise RuntimeError("Quotex no devolvió una lista válida de activos.")
 
     assets = [
-        asset
-        for asset in assets_data.keys()
-        if isinstance(asset, str)
-        and asset.lower().endswith("_otc")
+        name
+        for name in assets_data.keys()
+        if isinstance(name, str)
+        and "_otc" in name.lower()
     ]
 
     if not assets:
-        raise RuntimeError("Quotex no devolvió activos OTC disponibles")
+        raise RuntimeError("No se encontraron activos OTC disponibles.")
 
     return assets
 
@@ -196,7 +190,7 @@ async def analyze_asset(client, asset):
             )
         except Exception as error:
             log.warning(
-                "Error leyendo %s en %s: %s",
+                "Error en %s temporalidad %s: %s",
                 asset,
                 period,
                 error,
@@ -210,135 +204,145 @@ async def analyze_asset(client, asset):
         return {
             "asset": asset,
             "direction": "CALL",
-            "score": calls,
+            "confirmations": calls,
         }
 
     if puts >= 2 and calls == 0:
         return {
             "asset": asset,
             "direction": "PUT",
-            "score": puts,
+            "confirmations": puts,
         }
 
     return None
 
 
-# ================= COMANDOS TELEGRAM =================
+# =============== TELEGRAM ===============
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
     await update.message.reply_text(
         "🤖 QUOTEX BPG AI\n\n"
-        "Bot de análisis OTC M10.\n\n"
-        "/analizar - Iniciar análisis de 60 segundos\n"
-        "/estado - Consultar estado del bot"
+        "Análisis de activos OTC.\n\n"
+        "/analizar - Análisis de 60 segundos\n"
+        "/estado - Estado del bot"
     )
 
 
-async def estado_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def estado_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
     await update.message.reply_text(
         "🟢 Bot activo.\n"
-        "Modo: análisis, sin operaciones automáticas.\n"
-        "Cuenta Quotex: DEMO."
+        "Modo Quotex: DEMO.\n"
+        "Operaciones automáticas: DESACTIVADAS."
     )
 
 
 async def countdown(message, start_time):
-    last_text = None
-
     while True:
         elapsed = time.monotonic() - start_time
         remaining = max(0, 60 - int(elapsed))
 
-        text = (
-            "🔎 ANALIZANDO MERCADO OTC\n\n"
-            f"⏳ Tiempo restante: {remaining} segundos\n"
-            "📊 Temporalidades: M10 / M5 / M1\n"
-            "🧠 Indicadores: EMA / RSI / MACD"
-        )
-
-        if text != last_text:
-            try:
-                await message.edit_text(text)
-            except Exception:
-                pass
-
-            last_text = text
+        try:
+            await message.edit_text(
+                "🔎 ANÁLISIS OTC EN CURSO\n\n"
+                f"⏳ Tiempo restante: {remaining} segundos\n"
+                "📊 Temporalidades: M10 / M5 / M1\n"
+                "📈 Indicadores: EMA / RSI / MACD"
+            )
+        except Exception as error:
+            log.warning("No se pudo actualizar el contador: %s", error)
 
         if remaining <= 0:
             break
 
-        await asyncio.sleep(5)
+        await asyncio.sleep(min(5, remaining))
 
 
-async def analizar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def analizar_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
     if analysis_lock.locked():
         await update.message.reply_text(
-            "Ya hay un análisis en curso. Espera a que termine."
+            "Ya existe un análisis en curso. Espera a que termine."
         )
         return
 
     async with analysis_lock:
         status_message = await update.message.reply_text(
-            "⏳ Preparando conexión con Quotex..."
+            "⏳ Conectando con Quotex..."
         )
 
         client = None
-        best_signal = None
-        start_time = time.monotonic()
-
+        timer_message = None
         timer_task = None
+        best_signal = None
 
         try:
             client = await connect_quotex()
 
             assets = await get_otc_assets(client)
 
-            await status_message.edit_text(
-                f"🟢 Conectado a Quotex.\n"
-                f"Activos OTC encontrados: {len(assets)}\n"
-                "Comenzando análisis de 60 segundos..."
+            # Los 60 segundos comienzan después de conectar
+            # y obtener la lista de activos.
+            start_time = time.monotonic()
+            deadline = start_time + 60
+
+            timer_message = await update.message.reply_text(
+                "🔎 Preparando análisis OTC..."
             )
 
             timer_task = asyncio.create_task(
-                countdown(status_message, start_time)
+                countdown(timer_message, start_time)
             )
 
-            while time.monotonic() - start_time < 60:
-                for asset in assets:
-                    if time.monotonic() - start_time >= 60:
-                        break
+            await status_message.edit_text(
+                f"🟢 Conectado a Quotex.\n"
+                f"Activos OTC encontrados: {len(assets)}.\n"
+                "Analizando datos reales..."
+            )
 
-                    try:
-                        await status_message.edit_text(
-                            "🔎 ANALIZANDO OTC\n\n"
-                            f"📊 Par actual: {asset}\n"
-                            "⏳ Análisis en curso..."
-                        )
-                    except Exception:
-                        pass
+            for asset in assets:
+                remaining = deadline - time.monotonic()
 
-                    try:
-                        signal = await asyncio.wait_for(
-                            analyze_asset(client, asset),
-                            timeout=12,
-                        )
+                if remaining <= 0:
+                    break
 
-                        if signal:
-                            if (
-                                best_signal is None
-                                or signal["score"] > best_signal["score"]
-                            ):
-                                best_signal = signal
+                await status_message.edit_text(
+                    "📊 ANALIZANDO MERCADO OTC\n\n"
+                    f"Par actual: {asset}\n"
+                    "Temporalidades: M10 / M5 / M1"
+                )
 
-                    except Exception as error:
-                        log.warning(
-                            "No se pudo analizar %s: %s",
-                            asset,
-                            error,
-                        )
+                try:
+                    signal = await asyncio.wait_for(
+                        analyze_asset(client, asset),
+                        timeout=min(10, remaining),
+                    )
 
-                if time.monotonic() - start_time < 60:
-                    await asyncio.sleep(0.2)
+                    if signal:
+                        if (
+                            best_signal is None
+                            or signal["confirmations"]
+                            > best_signal["confirmations"]
+                        ):
+                            best_signal = signal
+
+                except asyncio.TimeoutError:
+                    log.warning("Tiempo agotado analizando %s", asset)
+
+                except Exception:
+                    log.exception("Error analizando %s", asset)
+
+            remaining = deadline - time.monotonic()
+
+            if remaining > 0:
+                await asyncio.sleep(remaining)
 
             if timer_task:
                 await timer_task
@@ -357,17 +361,18 @@ async def analizar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "✅ ANÁLISIS TERMINADO\n\n"
                     f"💹 Par: {best_signal['asset']}\n"
                     f"📍 Dirección: {direction}\n"
-                    f"📊 Confirmaciones: {best_signal['score']}/3\n"
-                    f"🕒 Hora: {now} (Santo Domingo)\n\n"
+                    f"📊 Confirmaciones: "
+                    f"{best_signal['confirmations']}/3\n"
+                    f"🕒 Hora: {now} Santo Domingo\n\n"
                     "⏱ Temporalidad objetivo: M10\n"
-                    "⚠️ Señal técnica, no garantía de resultado.\n"
+                    "⚠️ Resultado técnico, no garantía.\n"
                     "No se ejecutó ninguna operación."
                 )
             else:
                 result = (
                     "⚠️ ANÁLISIS TERMINADO\n\n"
                     "No se encontró una señal con confirmación "
-                    "suficiente usando los datos recibidos.\n\n"
+                    "suficiente en los datos recibidos.\n\n"
                     "No se inventará ninguna señal."
                 )
 
@@ -378,13 +383,17 @@ async def analizar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await status_message.edit_text(
                 "❌ No se pudo completar el análisis.\n\n"
-                f"Motivo: {str(error)[:500]}\n\n"
+                f"Motivo: {str(error)[:400]}\n"
                 "No se generó ninguna señal."
             )
 
         finally:
             if timer_task:
                 timer_task.cancel()
+                try:
+                    await timer_task
+                except asyncio.CancelledError:
+                    pass
 
             if client:
                 try:
@@ -393,7 +402,7 @@ async def analizar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     log.exception("Error cerrando Quotex")
 
 
-# ================= WEBHOOK Y SERVIDOR RENDER =================
+# =============== WEBHOOK RENDER ===============
 
 app.add_handler(CommandHandler("start", start_command))
 app.add_handler(CommandHandler("analizar", analizar_command))
@@ -401,15 +410,15 @@ app.add_handler(CommandHandler("estado", estado_command))
 
 
 async def http_response(writer, status, body):
-    body_bytes = body.encode("utf-8")
+    data = body.encode("utf-8")
 
     writer.write(
         (
             f"HTTP/1.1 {status}\r\n"
             "Content-Type: text/plain; charset=utf-8\r\n"
-            f"Content-Length: {len(body_bytes)}\r\n"
+            f"Content-Length: {len(data)}\r\n"
             "Connection: close\r\n\r\n"
-        ).encode("utf-8") + body_bytes
+        ).encode("utf-8") + data
     )
 
     await writer.drain()
@@ -424,16 +433,13 @@ async def handle_http(reader, writer):
             timeout=10,
         )
 
-        parts = request_line.decode(
-            "latin-1"
-        ).strip().split()
+        parts = request_line.decode("latin-1").strip().split()
 
         if len(parts) != 3:
             await http_response(writer, "400 Bad Request", "Bad request")
             return
 
         method, path, _ = parts
-
         headers = {}
 
         while True:
@@ -477,7 +483,6 @@ async def handle_http(reader, writer):
         )
 
         data = json.loads(body.decode("utf-8"))
-
         telegram_update = Update.de_json(data, app.bot)
 
         if telegram_update:
@@ -507,20 +512,18 @@ async def main():
 
     server = await asyncio.start_server(
         handle_http,
-        host="0.0.0.0",
-        port=PORT,
+        "0.0.0.0",
+        PORT,
     )
 
-    webhook_url = BASE_URL + "/telegram"
-
     await app.bot.set_webhook(
-        url=webhook_url,
+        url=BASE_URL + "/telegram",
         secret_token=WEBHOOK_SECRET,
         allowed_updates=["message"],
     )
 
-    log.info("Bot iniciado correctamente")
-    log.info("Servidor HTTP escuchando en puerto %s", PORT)
+    log.info("Bot iniciado.")
+    log.info("Servidor HTTP en puerto %s", PORT)
 
     try:
         async with server:
