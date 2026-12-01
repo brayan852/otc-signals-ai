@@ -1,4 +1,5 @@
 
+ 
 import asyncio
 import json
 import logging
@@ -7,28 +8,18 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from curl_cffi.requests import Response as CurlResponse
-
-# Compatibilidad para librerías que esperan reason_phrase.
-if not hasattr(CurlResponse, "reason_phrase"):
-    CurlResponse.reason_phrase = property(
-        lambda self: getattr(self, "reason", "")
-    )
-
+from otcharts import Client
 from telegram import Update
 from telegram.ext import (
     Application,
     CommandHandler,
     ContextTypes,
 )
-from pyquotex.stable_api import Quotex
 
-
-# =============== CONFIGURACIÓN ===============
+# =============== CONFIGURACION ===============
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-QX_EMAIL = os.environ["QUOTEX_EMAIL"]
-QX_PASSWORD = os.environ["QUOTEX_PASSWORD"]
+OTCHARTS_KEY = os.environ["OTCHARTS_API_KEY"]
 WEBHOOK_SECRET = os.environ["TELEGRAM_WEBHOOK_SECRET"]
 
 BASE_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
@@ -44,16 +35,69 @@ TIMEFRAMES = {
 
 ANALYSIS_SECONDS = 60
 CANDLE_COUNT = 80
-CANDLE_TIMEOUT = 6
+MAX_ASSETS = 5
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
-log = logging.getLogger("quotex_bot")
+log = logging.getLogger("quotex_otcharts_bot")
 
 app = Application.builder().token(TOKEN).updater(None).build()
 analysis_lock = asyncio.Lock()
+
+
+# =============== UTILIDADES OTCHARTS ===============
+
+def get_field(item, name, default=None):
+    if isinstance(item, dict):
+        return item.get(name, default)
+    return getattr(item, name, default)
+
+
+def create_client():
+    if not OTCHARTS_KEY:
+        raise RuntimeError("Falta OTCHARTS_API_KEY")
+    return Client()
+
+
+def get_available_assets(client):
+    symbols = client.symbols("quotex")
+
+    assets = []
+
+    for item in symbols:
+        symbol = get_field(item, "symbol")
+
+        if not symbol:
+            continue
+
+        if not str(symbol).lower().endswith("_otc"):
+            continue
+
+        # No analizar pares que Quotex indique como cerrados.
+        if get_field(item, "open") is False:
+            continue
+
+        assets.append({
+            "symbol": str(symbol),
+            "name": str(get_field(item, "name", symbol)),
+            "open": get_field(item, "open"),
+        })
+
+    return assets
+
+
+def get_remaining_quota(client):
+    usage = client.usage()
+    remaining = get_field(usage, "remaining")
+
+    if remaining is None:
+        raise RuntimeError(
+            "OTCharts no informó la cuota disponible."
+        )
+
+    return int(remaining)
 
 
 # =============== INDICADORES ===============
@@ -64,11 +108,15 @@ def ema_series(values, period):
 
     multiplier = 2 / (period + 1)
     result = sum(values[:period]) / period
+
     output = [None] * (period - 1)
     output.append(result)
 
     for value in values[period:]:
-        result = value * multiplier + result * (1 - multiplier)
+        result = (
+            value * multiplier
+            + result * (1 - multiplier)
+        )
         output.append(result)
 
     return output
@@ -90,8 +138,8 @@ def rsi(values, period=14):
 
     recent = changes[-period:]
 
-    gains = [max(change, 0) for change in recent]
-    losses = [abs(min(change, 0)) for change in recent]
+    gains = [max(x, 0) for x in recent]
+    losses = [abs(min(x, 0)) for x in recent]
 
     avg_gain = sum(gains) / period
     avg_loss = sum(losses) / period
@@ -135,22 +183,31 @@ def price_action_direction(opens, highs, lows, closes):
 
     last_open = opens[-1]
     last_close = closes[-1]
+
     previous_high = highs[-2]
     previous_low = lows[-2]
 
-    # Ruptura del máximo anterior.
     if last_close > previous_high and last_close > last_open:
         return "CALL"
 
-    # Ruptura del mínimo anterior.
     if last_close < previous_low and last_close < last_open:
         return "PUT"
 
     return None
 
 
+# =============== ANALISIS DE VELAS ===============
+
 def analyze_candles(candles):
-    if not isinstance(candles, list) or len(candles) < 60:
+    if not isinstance(candles, (list, tuple)):
+        return {
+            "direction": None,
+            "candidate": None,
+            "score": 0,
+            "reason": "Formato de velas incorrecto",
+        }
+
+    if len(candles) < 60:
         return {
             "direction": None,
             "candidate": None,
@@ -159,14 +216,25 @@ def analyze_candles(candles):
         }
 
     try:
-        # Las velas deben venir ordenadas de antiguas a recientes.
-        # Se excluye la última porque puede estar abierta.
+        # La ultima vela puede estar en formacion.
         closed = candles[:-1]
 
-        opens = [float(c["open"]) for c in closed]
-        highs = [float(c["high"]) for c in closed]
-        lows = [float(c["low"]) for c in closed]
-        closes = [float(c["close"]) for c in closed]
+        opens = [
+            float(get_field(c, "open"))
+            for c in closed
+        ]
+        highs = [
+            float(get_field(c, "high"))
+            for c in closed
+        ]
+        lows = [
+            float(get_field(c, "low"))
+            for c in closed
+        ]
+        closes = [
+            float(get_field(c, "close"))
+            for c in closed
+        ]
 
         fast = ema(closes, 9)
         slow = ema(closes, 21)
@@ -176,7 +244,13 @@ def analyze_candles(candles):
 
         if any(
             value is None
-            for value in (fast, slow, momentum, macd_line, signal_line)
+            for value in (
+                fast,
+                slow,
+                momentum,
+                macd_line,
+                signal_line,
+            )
         ):
             return {
                 "direction": None,
@@ -186,18 +260,21 @@ def analyze_candles(candles):
             }
 
         trend = None
+
         if fast > slow:
             trend = "CALL"
         elif fast < slow:
             trend = "PUT"
 
         momentum_direction = None
+
         if momentum > 50:
             momentum_direction = "CALL"
         elif momentum < 50:
             momentum_direction = "PUT"
 
         macd_direction = None
+
         if macd_line > signal_line:
             macd_direction = "CALL"
         elif macd_line < signal_line:
@@ -246,11 +323,11 @@ def analyze_candles(candles):
             "macd": macd_direction,
             "price_action": price_action,
             "votes": votes,
-            "reason": "Análisis técnico completado",
+            "reason": "Analisis completado",
         }
 
-    except (KeyError, TypeError, ValueError, IndexError) as error:
-        log.exception("Error calculando indicadores: %s", error)
+    except (TypeError, ValueError, KeyError, IndexError):
+        log.exception("Error procesando velas")
 
         return {
             "direction": None,
@@ -260,175 +337,118 @@ def analyze_candles(candles):
         }
 
 
-# =============== CONEXIÓN QUOTEX ===============
+# =============== CONSULTA DE OTCHARTS ===============
 
-async def connect_quotex():
-    client = Quotex(
-        email=QX_EMAIL,
-        password=QX_PASSWORD,
-        host="qxbroker.com",
-        lang="es",
+def fetch_candles(client, symbol, timeframe):
+    return client.candles(
+        "quotex",
+        symbol,
+        tf=timeframe,
+        limit=CANDLE_COUNT,
     )
 
-    # Seleccionar DEMO mediante el método de la biblioteca.
-    client.set_account_mode("PRACTICE")
 
-    connected, reason = await client.connect()
-
-    if not connected:
-        await client.close()
-        raise ConnectionError(
-            f"No se pudo conectar con Quotex: {reason}"
-        )
-
-    authenticated = await client.check_connect()
-
-    if not authenticated:
-        await client.close()
-        raise ConnectionError(
-            "La conexión WebSocket no quedó autenticada."
-        )
-
-    return client
-
-
-async def get_otc_assets(client):
-    assets_data = await client.get_all_assets()
-
-    if not isinstance(assets_data, dict):
-        raise RuntimeError(
-            "Quotex no devolvió el diccionario de activos."
-        )
-
-    assets = [
-        name
-        for name in assets_data.keys()
-        if isinstance(name, str)
-        and "_otc" in name.lower()
-    ]
-
-    if not assets:
-        raise RuntimeError(
-            "No se encontraron activos OTC disponibles."
-        )
-
-    return assets
-
-
-# =============== ANÁLISIS DE VELAS ===============
-
-async def get_timeframe_analysis(client, asset, period):
+async def get_timeframe_analysis(client, symbol, period):
     candles = await asyncio.wait_for(
-        client.get_candles(
-            asset,
-            time.time(),
-            period * CANDLE_COUNT,
+        asyncio.to_thread(
+            fetch_candles,
+            client,
+            symbol,
             period,
-            timeout=CANDLE_TIMEOUT,
         ),
-        timeout=CANDLE_TIMEOUT + 2,
+        timeout=12,
     )
-
-    if not candles:
-        return {
-            "direction": None,
-            "candidate": None,
-            "score": 0,
-            "reason": "Quotex no devolvió velas",
-        }
 
     return analyze_candles(candles)
 
 
 async def analyze_asset(client, asset):
+    symbol = asset["symbol"]
+
+    tasks = {
+        period: get_timeframe_analysis(
+            client,
+            symbol,
+            period,
+        )
+        for period in TIMEFRAMES
+    }
+
     results = {}
 
-    for period, timeframe in TIMEFRAMES.items():
-        try:
-            results[period] = await get_timeframe_analysis(
-                client,
-                asset,
-                period,
-            )
+    completed = await asyncio.gather(
+        *tasks.values(),
+        return_exceptions=True,
+    )
 
-        except asyncio.TimeoutError:
+    for period, result in zip(tasks.keys(), completed):
+        if isinstance(result, Exception):
             log.warning(
-                "Tiempo agotado: %s %s",
-                asset,
-                timeframe,
-            )
-
-            results[period] = {
-                "direction": None,
-                "candidate": None,
-                "score": 0,
-                "reason": "Tiempo agotado",
-            }
-
-        except Exception as error:
-            log.exception(
                 "Error en %s %s: %s",
-                asset,
-                timeframe,
-                error,
+                symbol,
+                TIMEFRAMES[period],
+                result,
             )
 
             results[period] = {
                 "direction": None,
                 "candidate": None,
                 "score": 0,
-                "reason": str(error),
+                "reason": str(result),
             }
+        else:
+            results[period] = result
 
     strong_calls = sum(
-        result.get("direction") == "CALL"
-        for result in results.values()
+        r.get("direction") == "CALL"
+        for r in results.values()
     )
 
     strong_puts = sum(
-        result.get("direction") == "PUT"
-        for result in results.values()
+        r.get("direction") == "PUT"
+        for r in results.values()
     )
 
     candidate_calls = sum(
-        result.get("candidate") == "CALL"
-        for result in results.values()
+        r.get("candidate") == "CALL"
+        for r in results.values()
     )
 
     candidate_puts = sum(
-        result.get("candidate") == "PUT"
-        for result in results.values()
+        r.get("candidate") == "PUT"
+        for r in results.values()
     )
 
-    final_direction = None
-    candidate_direction = None
+    direction = None
+    candidate = None
 
     if strong_calls >= 2:
-        final_direction = "CALL"
+        direction = "CALL"
     elif strong_puts >= 2:
-        final_direction = "PUT"
+        direction = "PUT"
 
     if candidate_calls > candidate_puts:
-        candidate_direction = "CALL"
+        candidate = "CALL"
     elif candidate_puts > candidate_calls:
-        candidate_direction = "PUT"
+        candidate = "PUT"
 
     total_score = sum(
-        result.get("score", 0)
-        for result in results.values()
+        r.get("score", 0)
+        for r in results.values()
     )
 
     return {
-        "asset": asset,
+        "asset": symbol,
+        "name": asset["name"],
         "results": results,
-        "direction": final_direction,
-        "candidate": candidate_direction,
+        "direction": direction,
+        "candidate": candidate,
         "confirmations": max(strong_calls, strong_puts),
         "total_score": total_score,
     }
 
 
-# =============== FORMATO DE RESULTADO ===============
+# =============== RESULTADOS ===============
 
 def format_timeframe_result(result):
     direction = result.get("direction")
@@ -449,96 +469,91 @@ def format_timeframe_result(result):
     return "⚪ Sin confirmar"
 
 
-def format_analysis_result(best):
+def format_analysis_result(best, scanned, quota):
     now = datetime.now(TZ).strftime("%H:%M:%S")
-
-    asset = best["asset"]
-    results = best["results"]
 
     details = []
 
     for period, timeframe in TIMEFRAMES.items():
         details.append(
             f"{timeframe}: "
-            f"{format_timeframe_result(results[period])}"
+            f"{format_timeframe_result(best['results'][period])}"
         )
 
     timeframe_text = "\n".join(details)
 
     if best["direction"]:
-        direction = best["direction"]
+        final_direction = best["direction"]
 
-        if direction == "CALL":
-            final_text = "🟢 CALL — SUBE"
-        else:
-            final_text = "🔴 PUT — BAJA"
+        final_text = (
+            "🟢 CALL — SUBE"
+            if final_direction == "CALL"
+            else "🔴 PUT — BAJA"
+        )
 
         return (
             "✅ ANÁLISIS TERMINADO\n\n"
-            f"💹 Par: {asset}\n\n"
+            f"💹 Par: {best['asset']}\n"
+            f"📛 Nombre: {best['name']}\n\n"
             "📊 RESULTADO POR TEMPORALIDAD\n"
             f"{timeframe_text}\n\n"
-            "🎯 SEÑAL FINAL\n"
+            "🎯 SEÑAL TÉCNICA\n"
             f"{final_text}\n"
             f"📈 Confirmaciones: {best['confirmations']}/3\n"
-            "⏱ Entrada objetivo: próxima vela M10\n"
+            "⏱ Referencia: próxima vela M10\n\n"
+            f"🔎 Pares analizados: {scanned}\n"
+            f"📦 Solicitudes restantes: {quota}\n"
             f"🕒 Hora: {now} Santo Domingo\n\n"
-            "⚠️ Resultado técnico, no garantía.\n"
+            "⚠️ No garantiza resultados.\n"
             "No se ejecutó ninguna operación."
         )
 
     if best["candidate"]:
-        candidate = best["candidate"]
-
-        if candidate == "CALL":
-            candidate_text = "🟡 CALL — SUBE"
-        else:
-            candidate_text = "🟡 PUT — BAJA"
+        candidate_text = (
+            "CALL — SUBE"
+            if best["candidate"] == "CALL"
+            else "PUT — BAJA"
+        )
 
         return (
             "⚠️ ANÁLISIS TERMINADO\n\n"
-            f"💹 Par con mejor puntuación: {asset}\n\n"
+            f"💹 Mejor candidato: {best['asset']}\n\n"
             "📊 RESULTADO POR TEMPORALIDAD\n"
             f"{timeframe_text}\n\n"
-            "🔎 MEJOR CANDIDATO EXPLORATORIO\n"
-            f"{candidate_text}\n\n"
+            f"🔎 Candidato exploratorio: {candidate_text}\n"
             "❗ No alcanzó confirmaciones suficientes.\n"
-            "No debe tratarse como entrada operable.\n"
+            "No debe tratarse como entrada operable.\n\n"
+            f"📦 Solicitudes restantes: {quota}\n"
             f"🕒 Hora: {now} Santo Domingo"
         )
 
     return (
         "⚠️ ANÁLISIS TERMINADO\n\n"
-        "No se encontró un candidato con datos "
-        "e indicadores suficientes.\n\n"
+        f"Par evaluado: {best['asset']}\n"
+        "No se encontraron confirmaciones suficientes.\n"
         "No se inventará una dirección."
     )
 
 
 # =============== TELEGRAM ===============
 
-async def start_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🤖 QUOTEX BPG AI\n\n"
-        "Análisis de activos OTC.\n\n"
-        "/analizar - Análisis de 60 segundos\n"
+        "Fuente de datos: OTCharts.\n"
+        "Mercado: Quotex OTC.\n\n"
+        "/analizar - Analisis de 60 segundos\n"
         "/estado - Estado del bot"
     )
 
 
-async def estado_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def estado_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🟢 Bot activo.\n"
-        "Conexión: se comprueba al analizar.\n"
-        "Cuenta Quotex: DEMO.\n"
+        "Fuente: OTCharts.\n"
+        "Mercado: Quotex OTC.\n"
         "Temporalidades: M10 / M5 / M1.\n"
-        "Operaciones automáticas: DESACTIVADAS."
+        "Operaciones automaticas: DESACTIVADAS."
     )
 
 
@@ -556,14 +571,11 @@ async def countdown(message, start_time):
                 f"⏳ Tiempo restante: {remaining} segundos\n"
                 "📊 Temporalidades: M10 / M5 / M1\n"
                 "📈 Indicadores: EMA / RSI / MACD\n"
-                "🕯️ Análisis de acción del precio"
+                "🕯️ Acción del precio\n"
+                "🌐 Fuente: OTCharts"
             )
-
         except Exception as error:
-            log.warning(
-                "No se pudo actualizar el contador: %s",
-                error,
-            )
+            log.warning("Contador: %s", error)
 
         if remaining <= 0:
             break
@@ -571,69 +583,100 @@ async def countdown(message, start_time):
         await asyncio.sleep(min(5, remaining))
 
 
-async def analizar_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def analizar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if analysis_lock.locked():
         await update.message.reply_text(
-            "Ya existe un análisis en curso. "
-            "Espera a que termine."
+            "Ya existe un análisis en curso. Espera."
         )
         return
 
     async with analysis_lock:
-        status_message = await update.message.reply_text(
-            "⏳ Conectando con Quotex..."
+        status = await update.message.reply_text(
+            "⏳ Preparando conexión con OTCharts..."
         )
 
-        client = None
         timer_message = None
         timer_task = None
 
-        best_confirmed = None
-        best_candidate = None
-
         try:
-            client = await connect_quotex()
-
-            assets = await get_otc_assets(client)
+            client = await asyncio.to_thread(create_client)
 
             start_time = time.monotonic()
             deadline = start_time + ANALYSIS_SECONDS
 
             timer_message = await update.message.reply_text(
-                "🔎 Preparando análisis OTC..."
+                "🔎 Iniciando análisis OTC..."
             )
 
             timer_task = asyncio.create_task(
                 countdown(timer_message, start_time)
             )
 
-            await status_message.edit_text(
-                "🟢 Conectado y autenticado en Quotex.\n"
-                f"Activos OTC encontrados: {len(assets)}.\n"
-                "Comenzando análisis de datos..."
+            # symbols() consume una solicitud.
+            assets = await asyncio.wait_for(
+                asyncio.to_thread(
+                    get_available_assets,
+                    client,
+                ),
+                timeout=12,
             )
 
-            for asset in assets:
-                remaining = deadline - time.monotonic()
+            if not assets:
+                raise RuntimeError(
+                    "OTCharts no encontró pares OTC abiertos."
+                )
 
-                if remaining <= 0:
+            # usage() no consume cuota.
+            quota = await asyncio.to_thread(
+                get_remaining_quota,
+                client,
+            )
+
+            # Tres solicitudes por par: M10, M5 y M1.
+            affordable_assets = min(
+                MAX_ASSETS,
+                quota // len(TIMEFRAMES),
+            )
+
+            assets = assets[:affordable_assets]
+
+            if not assets:
+                raise RuntimeError(
+                    "Cuota insuficiente para consultar "
+                    "las tres temporalidades."
+                )
+
+            await status.edit_text(
+                "🟢 Conexión con OTCharts correcta.\n"
+                f"Pares disponibles: {len(assets)}.\n"
+                f"Solicitudes restantes: {quota}.\n"
+                "Comenzando análisis..."
+            )
+
+            best_confirmed = None
+            best_candidate = None
+            scanned = 0
+
+            for asset in assets:
+                remaining_time = deadline - time.monotonic()
+
+                if remaining_time <= 2:
                     break
 
-                await status_message.edit_text(
+                await status.edit_text(
                     "📊 ANALIZANDO MERCADO OTC\n\n"
-                    f"Par actual: {asset}\n"
+                    f"Par actual: {asset['symbol']}\n"
                     "Temporalidades: M10 / M5 / M1\n"
-                    "Indicadores: EMA / RSI / MACD"
+                    "Fuente: OTCharts"
                 )
 
                 try:
                     analysis = await asyncio.wait_for(
                         analyze_asset(client, asset),
-                        timeout=min(22, remaining),
+                        timeout=min(15, remaining_time),
                     )
+
+                    scanned += 1
 
                     if analysis["direction"]:
                         if (
@@ -658,48 +701,49 @@ async def analizar_command(
 
                 except asyncio.TimeoutError:
                     log.warning(
-                        "Tiempo agotado analizando activo %s",
-                        asset,
+                        "Tiempo agotado: %s",
+                        asset["symbol"],
                     )
 
-                except Exception:
-                    log.exception(
-                        "Error analizando activo %s",
-                        asset,
-                    )
+            remaining_time = deadline - time.monotonic()
 
-            remaining = deadline - time.monotonic()
-
-            if remaining > 0:
-                await asyncio.sleep(remaining)
+            if remaining_time > 0:
+                await asyncio.sleep(remaining_time)
 
             if timer_task:
                 await timer_task
                 timer_task = None
 
+            quota = await asyncio.to_thread(
+                get_remaining_quota,
+                client,
+            )
+
             best = best_confirmed or best_candidate
 
             if best:
-                result = format_analysis_result(best)
+                result = format_analysis_result(
+                    best,
+                    scanned,
+                    quota,
+                )
             else:
-                now = datetime.now(TZ).strftime("%H:%M:%S")
-
                 result = (
                     "⚠️ ANÁLISIS TERMINADO\n\n"
-                    "No se recibieron suficientes datos "
-                    "para construir una señal o candidato.\n\n"
+                    "No se recibieron datos suficientes "
+                    "para confirmar una dirección.\n\n"
                     "No se inventará ninguna señal.\n"
-                    f"🕒 Hora: {now} Santo Domingo"
+                    f"📦 Solicitudes restantes: {quota}"
                 )
 
-            await status_message.edit_text(result)
+            await status.edit_text(result)
 
         except Exception as error:
             log.exception("Error durante el análisis")
 
-            await status_message.edit_text(
-                "❌ No se pudo completar el análisis.\n\n"
-                f"Motivo: {str(error)[:400]}\n"
+            await status.edit_text(
+                "❌ NO SE PUDO COMPLETAR EL ANÁLISIS\n\n"
+                f"Motivo: {str(error)[:500]}\n\n"
                 "No se generó ninguna señal."
             )
 
@@ -712,16 +756,8 @@ async def analizar_command(
                 except asyncio.CancelledError:
                     pass
 
-            if client:
-                try:
-                    await client.close()
-                except Exception:
-                    log.exception(
-                        "Error cerrando conexión Quotex"
-                    )
 
-
-# =============== WEBHOOK RENDER ===============
+# =============== SERVIDOR HTTP RENDER ===============
 
 app.add_handler(CommandHandler("start", start_command))
 app.add_handler(CommandHandler("analizar", analizar_command))
@@ -786,7 +822,11 @@ async def handle_http(reader, writer):
             "/health",
             "/healthz",
         ):
-            await http_response(writer, "200 OK", "OK")
+            await http_response(
+                writer,
+                "200 OK",
+                "OK",
+            )
             return
 
         if method != "POST" or path != "/telegram":
@@ -837,10 +877,14 @@ async def handle_http(reader, writer):
         if telegram_update:
             await app.update_queue.put(telegram_update)
 
-        await http_response(writer, "200 OK", "OK")
+        await http_response(
+            writer,
+            "200 OK",
+            "OK",
+        )
 
     except Exception:
-        log.exception("Error procesando solicitud HTTP")
+        log.exception("Error HTTP")
 
         try:
             await http_response(
@@ -873,7 +917,7 @@ async def main():
         allowed_updates=["message"],
     )
 
-    log.info("Bot iniciado.")
+    log.info("Bot OTCharts iniciado.")
     log.info("Servidor HTTP en puerto %s", PORT)
 
     try:
