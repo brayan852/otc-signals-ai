@@ -1,3 +1,4 @@
+
 import asyncio
 import logging
 import math
@@ -27,6 +28,20 @@ TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TWELVE_DATA_API_KEY = os.environ["TWELVE_DATA_API_KEY"]
 
 API_URL = "https://api.twelvedata.com"
+
+# ============================================================
+# PARES PRINCIPALES FOREX
+# ============================================================
+
+QUOTEX_MAJOR_PAIRS = [
+    "EUR/USD",
+    "GBP/USD",
+    "USD/JPY",
+    "AUD/USD",
+    "USD/CAD",
+    "USD/CHF",
+    "NZD/USD",
+]
 
 TIMEFRAMES = {
     "M1": {"api": "1min", "minutes": 1},
@@ -145,28 +160,44 @@ async def get_forex_pairs(force=False):
     now = time.time()
 
     if PAIR_CACHE and not force and now - PAIR_CACHE_TIME < 1800:
-        return PAIR_CACHE
+        return PAIR_CACHE.copy()
 
     data = await api_get("forex_pairs")
     raw_pairs = data.get("data", [])
 
-    pairs = []
+    available_pairs = set()
 
     for item in raw_pairs:
         symbol = item.get("symbol")
 
-        if symbol and "/" in str(symbol):
-            pairs.append(str(symbol).strip())
+        if symbol:
+            normalized = str(symbol).strip().upper()
+            available_pairs.add(normalized)
 
-    pairs = sorted(set(pairs))
+    # Mostrar solamente los siete pares principales.
+    # Se comprueba que Twelve Data tenga cada instrumento.
+    pairs = [
+        pair
+        for pair in QUOTEX_MAJOR_PAIRS
+        if pair in available_pairs
+    ]
 
     if not pairs:
-        raise RuntimeError("No se encontraron pares Forex.")
+        raise RuntimeError(
+            "Twelve Data no devolvió ninguno de los "
+            "7 pares principales configurados. "
+            "Comprueba la disponibilidad de Forex en tu API."
+        )
 
     PAIR_CACHE = pairs
     PAIR_CACHE_TIME = now
 
-    return pairs
+    logger.info(
+        "Pares Forex principales disponibles: %s",
+        ", ".join(pairs),
+    )
+
+    return pairs.copy()
 
 
 async def get_candles(symbol, interval, outputsize=MAX_CANDLES):
@@ -1222,6 +1253,21 @@ async def button_handler(
 
     if query.data.startswith("PAIR:"):
         symbol = query.data.split(":", 1)[1]
+
+        # Validar que el par pertenezca a la lista permitida.
+        if symbol not in QUOTEX_MAJOR_PAIRS:
+            await query.edit_message_text(
+                "Par no permitido. Usa /analizar para elegir uno válido."
+            )
+            return
+
+        state = USER_STATE.get(user_id)
+
+        if not state or state.get("step") != "pair":
+            await query.edit_message_text(
+                "La selección expiró. Usa /analizar nuevamente."
+            )
+            return
 
         USER_STATE[user_id] = {
             "step": "timeframe",
