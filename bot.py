@@ -1,18 +1,15 @@
-
-import os
 import asyncio
 import logging
+import math
+import os
+import time
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
 import numpy as np
 import pandas as pd
 
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -21,155 +18,157 @@ from telegram.ext import (
 )
 
 # ============================================================
-# 1. CONFIGURACION
+# CONFIGURACION
 # ============================================================
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TWELVE_DATA_KEY = os.getenv("TWELVE_DATA_API_KEY")
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+TWELVE_DATA_API_KEY = os.environ["TWELVE_DATA_API_KEY"]
 
-BASE_URL = "https://api.twelvedata.com"
-TIMEOUT = aiohttp.ClientTimeout(total=25)
+API_URL = "https://api.twelvedata.com"
 
-MAX_PAIRS_PER_PAGE = 10
+TIMEFRAMES = {
+    "M1": {"api": "1min", "minutes": 1},
+    "M5": {"api": "5min", "minutes": 5},
+    "M10": {"api": "1min", "minutes": 10},
+}
+
 MIN_CANDLES = 100
+MAX_CANDLES = 500
+REQUEST_TIMEOUT = 25
 
 logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("forex_bot")
 
-# Estado temporal por usuario.
-USER_PAIRS = {}
-USER_SELECTION = {}
+API_SEMAPHORE = asyncio.Semaphore(3)
+PAIR_CACHE = []
+PAIR_CACHE_TIME = 0
+
+USER_STATE = {}
 USER_LOCKS = {}
 
-# ============================================================
-# 2. UTILIDADES
-# ============================================================
 
-def get_lock(user_id):
-    if user_id not in USER_LOCKS:
-        USER_LOCKS[user_id] = asyncio.Lock()
-    return USER_LOCKS[user_id]
-
+# ============================================================
+# UTILIDADES
+# ============================================================
 
 def utc_now():
     return datetime.now(timezone.utc)
 
 
-def interval_minutes(timeframe):
-    return {
-        "M1": 1,
-        "M5": 5,
-        "M10": 10,
-        "M15": 15,
-        "M30": 30,
-    }[timeframe]
+def safe_float(value, default=0.0):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def get_user_lock(user_id):
+    if user_id not in USER_LOCKS:
+        USER_LOCKS[user_id] = asyncio.Lock()
+    return USER_LOCKS[user_id]
+
+
+def timeframe_minutes(timeframe):
+    return TIMEFRAMES[timeframe]["minutes"]
 
 
 def next_candle_time(timeframe):
-    minutes = interval_minutes(timeframe)
+    minutes = timeframe_minutes(timeframe)
     now = utc_now()
 
-    minute = (now.minute // minutes) * minutes
-    candle_start = now.replace(
-        minute=minute,
+    total = now.hour * 60 + now.minute
+    next_total = ((total // minutes) + 1) * minutes
+
+    days = next_total // 1440
+    next_total %= 1440
+
+    result = now.replace(
+        hour=next_total // 60,
+        minute=next_total % 60,
         second=0,
         microsecond=0,
     )
 
-    if candle_start <= now:
-        candle_start += timedelta(minutes=minutes)
+    if days:
+        result += timedelta(days=days)
 
-    return candle_start
+    return result
 
 
 def format_time(value):
     return value.strftime("%H:%M:%S UTC")
 
 
-def safe_float(value, default=0.0):
-    try:
-        result = float(value)
-        if np.isfinite(result):
-            return result
-    except (TypeError, ValueError):
-        pass
-    return default
-
-
-def clamp(value, low=-1.0, high=1.0):
-    return max(low, min(high, value))
-
-
-def normalize_symbol(symbol):
-    return str(symbol).replace("_", "/").upper().strip()
-
-
 # ============================================================
-# 3. CONEXION CON TWELVE DATA
+# API TWELVE DATA
 # ============================================================
 
-async def api_get(session, endpoint, params):
-    params["apikey"] = TWELVE_DATA_KEY
+async def api_get(endpoint, params=None):
+    request_params = dict(params or {})
+    request_params["apikey"] = TWELVE_DATA_API_KEY
 
-    async with session.get(
-        f"{BASE_URL}/{endpoint}",
-        params=params,
-    ) as response:
+    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
 
-        data = await response.json(content_type=None)
+    async with API_SEMAPHORE:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                f"{API_URL}/{endpoint}",
+                params=request_params,
+            ) as response:
 
-        if response.status != 200:
-            raise RuntimeError(
-                f"Error HTTP de Twelve Data: {response.status}"
-            )
+                data = await response.json(content_type=None)
 
-        if isinstance(data, dict) and data.get("status") == "error":
-            raise RuntimeError(
-                data.get("message", "Error de Twelve Data")
-            )
+                if response.status != 200:
+                    raise RuntimeError(
+                        f"Error HTTP Twelve Data: {response.status}"
+                    )
 
-        if isinstance(data, dict) and data.get("code"):
-            raise RuntimeError(
-                data.get("message", "Error de API")
-            )
+                if isinstance(data, dict):
+                    if data.get("status") == "error" or data.get("code"):
+                        raise RuntimeError(
+                            data.get("message", "Error de Twelve Data")
+                        )
 
-        return data
+                return data
 
 
-async def get_forex_pairs(session):
-    data = await api_get(
-        session,
-        "forex_pairs",
-        {},
-    )
+async def get_forex_pairs(force=False):
+    global PAIR_CACHE, PAIR_CACHE_TIME
 
-    rows = data.get("data", [])
+    now = time.time()
+
+    if PAIR_CACHE and not force and now - PAIR_CACHE_TIME < 1800:
+        return PAIR_CACHE
+
+    data = await api_get("forex_pairs")
+    raw_pairs = data.get("data", [])
 
     pairs = []
 
-    for item in rows:
+    for item in raw_pairs:
         symbol = item.get("symbol")
 
-        if not symbol:
-            base = item.get("currency_base")
-            quote = item.get("currency_quote")
+        if symbol and "/" in str(symbol):
+            pairs.append(str(symbol).strip())
 
-            if base and quote:
-                symbol = f"{base}/{quote}"
+    pairs = sorted(set(pairs))
 
-        if symbol:
-            pairs.append(normalize_symbol(symbol))
+    if not pairs:
+        raise RuntimeError("No se encontraron pares Forex.")
 
-    return sorted(set(pairs))
+    PAIR_CACHE = pairs
+    PAIR_CACHE_TIME = now
+
+    return pairs
 
 
-async def get_candles(session, symbol, interval, outputsize=500):
+async def get_candles(symbol, interval, outputsize=MAX_CANDLES):
     data = await api_get(
-        session,
         "time_series",
         {
             "symbol": symbol,
@@ -184,38 +183,24 @@ async def get_candles(session, symbol, interval, outputsize=500):
 
     if not values:
         raise RuntimeError(
-            data.get("message", "No llegaron velas del mercado.")
+            f"No llegaron velas para {symbol} en {interval}."
         )
 
     df = pd.DataFrame(values)
 
     required = ["datetime", "open", "high", "low", "close"]
 
-    for column in required:
-        if column not in df.columns:
-            raise RuntimeError(
-                f"Falta la columna {column} en los datos."
-            )
+    if any(column not in df.columns for column in required):
+        raise RuntimeError("La respuesta de velas está incompleta.")
+
+    for column in ["open", "high", "low", "close"]:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
 
     df["datetime"] = pd.to_datetime(
         df["datetime"],
         utc=True,
         errors="coerce",
     )
-
-    for column in ["open", "high", "low", "close"]:
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce",
-        )
-
-    if "volume" in df.columns:
-        df["volume"] = pd.to_numeric(
-            df["volume"],
-            errors="coerce",
-        )
-    else:
-        df["volume"] = 0.0
 
     df = df.dropna(
         subset=["datetime", "open", "high", "low", "close"]
@@ -225,198 +210,200 @@ async def get_candles(session, symbol, interval, outputsize=500):
     df = df.drop_duplicates("datetime")
     df = df.set_index("datetime")
 
-    # Solo se utilizan velas completamente cerradas.
-    now = pd.Timestamp.now(tz="UTC")
-    duration = pd.Timedelta(minutes=int(interval.replace("min", "")))
+    interval_minutes = {
+        "1min": 1,
+        "5min": 5,
+        "15min": 15,
+    }.get(interval)
 
-    df = df[df.index + duration <= now]
+    if interval_minutes:
+        cutoff = utc_now() - timedelta(minutes=interval_minutes)
+        df = df[df.index <= cutoff]
 
     if len(df) < MIN_CANDLES:
         raise RuntimeError(
-            f"Datos insuficientes: llegaron {len(df)} velas cerradas."
+            f"Datos insuficientes: {len(df)} velas; "
+            f"se necesitan {MIN_CANDLES}."
         )
 
-    return df
+    return df.tail(MAX_CANDLES).copy()
 
 
-# ============================================================
-# 4. AGREGACION DE TEMPORALIDADES
-# ============================================================
+async def get_analysis_frames(symbol, selected_timeframe):
+    tasks = {
+        "M1": get_candles(symbol, "1min"),
+        "M5": get_candles(symbol, "5min"),
+        "M15": get_candles(symbol, "15min"),
+    }
 
-def resample_candles(df, minutes):
-    rule = f"{minutes}min"
-
-    result = df.resample(
-        rule,
-        label="left",
-        closed="left",
-    ).agg({
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last",
-        "volume": "sum",
-    })
-
-    result = result.dropna(
-        subset=["open", "high", "low", "close"]
+    results = await asyncio.gather(
+        *tasks.values(),
+        return_exceptions=True,
     )
 
-    now = pd.Timestamp.now(tz="UTC")
-    duration = pd.Timedelta(minutes=minutes)
+    frames = {}
 
-    result = result[result.index + duration <= now]
+    for timeframe, result in zip(tasks.keys(), results):
+        if isinstance(result, Exception):
+            logger.warning(
+                "No se obtuvo %s para %s: %s",
+                timeframe,
+                symbol,
+                result,
+            )
+        else:
+            frames[timeframe] = result
 
-    return result
+    if selected_timeframe not in frames:
+        raise RuntimeError(
+            f"No hay datos suficientes para {selected_timeframe}."
+        )
+
+    return frames
 
 
 # ============================================================
-# 5. INDICADORES TECNICOS
+# INDICADORES
 # ============================================================
 
-def calculate_indicators(df):
-    d = df.copy()
+def calculate_rsi(series, period=14):
+    delta = series.diff()
 
-    close = d["close"]
-    high = d["high"]
-    low = d["low"]
-    open_price = d["open"]
-
-    # Medias moviles.
-    for period in [5, 9, 12, 20, 21, 26, 50, 100, 200]:
-        d[f"ema{period}"] = close.ewm(
-            span=period,
-            adjust=False,
-        ).mean()
-
-    d["sma20"] = close.rolling(20).mean()
-    d["sma50"] = close.rolling(50).mean()
-    d["sma200"] = close.rolling(200).mean()
-
-    # MACD.
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-
-    d["macd"] = ema12 - ema26
-    d["macd_signal"] = d["macd"].ewm(
-        span=9,
-        adjust=False,
-    ).mean()
-
-    d["macd_hist"] = d["macd"] - d["macd_signal"]
-
-    # RSI.
-    delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
-        alpha=1 / 14,
+        alpha=1 / period,
         adjust=False,
+        min_periods=period,
     ).mean()
 
     avg_loss = loss.ewm(
-        alpha=1 / 14,
+        alpha=1 / period,
         adjust=False,
+        min_periods=period,
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
-    d["rsi"] = 100 - (100 / (1 + rs))
 
-    # RSI corto y largo.
-    for period in [7, 21]:
-        g = delta.clip(lower=0).ewm(
-            alpha=1 / period,
-            adjust=False,
-        ).mean()
+    result = 100 - (100 / (1 + rs))
 
-        l = (-delta.clip(upper=0)).ewm(
-            alpha=1 / period,
-            adjust=False,
-        ).mean()
+    return result.fillna(50)
 
-        r = g / l.replace(0, np.nan)
-        d[f"rsi{period}"] = 100 - (100 / (1 + r))
 
-    # Bollinger Bands.
-    d["bb_mid"] = close.rolling(20).mean()
-    bb_std = close.rolling(20).std()
+def calculate_atr(df, period=14):
+    previous = df["close"].shift(1)
 
-    d["bb_upper"] = d["bb_mid"] + 2 * bb_std
-    d["bb_lower"] = d["bb_mid"] - 2 * bb_std
-
-    d["bb_width"] = (
-        (d["bb_upper"] - d["bb_lower"])
-        / d["bb_mid"].replace(0, np.nan)
-    )
-
-    # ATR.
-    previous_close = close.shift(1)
-
-    tr = pd.concat(
+    ranges = pd.concat(
         [
-            high - low,
-            (high - previous_close).abs(),
-            (low - previous_close).abs(),
+            df["high"] - df["low"],
+            (df["high"] - previous).abs(),
+            (df["low"] - previous).abs(),
         ],
         axis=1,
-    ).max(axis=1)
+    )
 
-    d["tr"] = tr
-    d["atr"] = tr.ewm(
-        alpha=1 / 14,
+    return ranges.max(axis=1).ewm(
+        alpha=1 / period,
+        adjust=False,
+        min_periods=period,
+    ).mean()
+
+
+def calculate_adx(df, period=14):
+    up = df["high"].diff()
+    down = -df["low"].diff()
+
+    plus_dm = pd.Series(
+        np.where((up > down) & (up > 0), up, 0.0),
+        index=df.index,
+    )
+
+    minus_dm = pd.Series(
+        np.where((down > up) & (down > 0), down, 0.0),
+        index=df.index,
+    )
+
+    atr = calculate_atr(df, period).replace(0, np.nan)
+
+    plus_di = (
+        100 * plus_dm.ewm(alpha=1 / period, adjust=False).mean() / atr
+    )
+
+    minus_di = (
+        100 * minus_dm.ewm(alpha=1 / period, adjust=False).mean() / atr
+    )
+
+    denominator = (plus_di + minus_di).replace(0, np.nan)
+
+    dx = 100 * (plus_di - minus_di).abs() / denominator
+
+    adx = dx.ewm(
+        alpha=1 / period,
+        adjust=False,
+        min_periods=period,
+    ).mean()
+
+    return plus_di.fillna(0), minus_di.fillna(0), adx.fillna(0)
+
+
+def calculate_indicators(df):
+    data = df.copy()
+    close = data["close"]
+    high = data["high"]
+    low = data["low"]
+
+    for period in [5, 9, 12, 20, 21, 26, 50, 100, 200]:
+        data[f"ema_{period}"] = close.ewm(
+            span=period,
+            adjust=False,
+        ).mean()
+
+    for period in [20, 50, 200]:
+        data[f"sma_{period}"] = close.rolling(period).mean()
+
+    data["rsi_7"] = calculate_rsi(close, 7)
+    data["rsi_14"] = calculate_rsi(close, 14)
+    data["rsi_21"] = calculate_rsi(close, 21)
+
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+
+    data["macd"] = ema12 - ema26
+    data["macd_signal"] = data["macd"].ewm(
+        span=9,
         adjust=False,
     ).mean()
 
-    # ADX y DI.
-    up_move = high.diff()
-    down_move = -low.diff()
+    data["macd_hist"] = data["macd"] - data["macd_signal"]
 
-    plus_dm = up_move.where(
-        (up_move > down_move) & (up_move > 0),
-        0.0,
+    data["atr"] = calculate_atr(data)
+
+    (
+        data["plus_di"],
+        data["minus_di"],
+        data["adx"],
+    ) = calculate_adx(data)
+
+    middle = close.rolling(20).mean()
+    deviation = close.rolling(20).std(ddof=0)
+
+    data["bb_middle"] = middle
+    data["bb_upper"] = middle + 2 * deviation
+    data["bb_lower"] = middle - 2 * deviation
+
+    data["bb_width"] = (
+        (data["bb_upper"] - data["bb_lower"])
+        / middle.replace(0, np.nan)
     )
 
-    minus_dm = down_move.where(
-        (down_move > up_move) & (down_move > 0),
-        0.0,
-    )
-
-    atr_safe = d["atr"].replace(0, np.nan)
-
-    d["plus_di"] = (
-        100 * plus_dm.ewm(alpha=1 / 14, adjust=False).mean()
-        / atr_safe
-    )
-
-    d["minus_di"] = (
-        100 * minus_dm.ewm(alpha=1 / 14, adjust=False).mean()
-        / atr_safe
-    )
-
-    dx = (
-        100
-        * (d["plus_di"] - d["minus_di"]).abs()
-        / (d["plus_di"] + d["minus_di"]).replace(0, np.nan)
-    )
-
-    d["adx"] = dx.ewm(
-        alpha=1 / 14,
-        adjust=False,
-    ).mean()
-
-    # Estocastico.
     lowest = low.rolling(14).min()
     highest = high.rolling(14).max()
+    denominator = (highest - lowest).replace(0, np.nan)
 
-    d["stoch_k"] = (
-        100 * (close - lowest)
-        / (highest - lowest).replace(0, np.nan)
-    )
+    data["stoch_k"] = 100 * (close - lowest) / denominator
+    data["stoch_d"] = data["stoch_k"].rolling(3).mean()
 
-    d["stoch_d"] = d["stoch_k"].rolling(3).mean()
-
-    # CCI.
     typical = (high + low + close) / 3
     typical_mean = typical.rolling(20).mean()
 
@@ -425,577 +412,448 @@ def calculate_indicators(df):
         raw=True,
     )
 
-    d["cci"] = (
+    data["cci"] = (
         (typical - typical_mean)
         / (0.015 * mean_deviation.replace(0, np.nan))
     )
 
-    # Williams %R.
-    d["williams"] = (
-        -100
-        * (highest - close)
-        / (highest - lowest).replace(0, np.nan)
+    highest14 = high.rolling(14).max()
+    lowest14 = low.rolling(14).min()
+
+    data["williams_r"] = (
+        -100 * (highest14 - close)
+        / (highest14 - lowest14).replace(0, np.nan)
     )
 
-    # ROC y Momentum.
-    d["roc"] = close.pct_change(10) * 100
-    d["momentum"] = close - close.shift(10)
+    data["roc"] = close.pct_change(10) * 100
+    data["momentum"] = close - close.shift(10)
 
-    # TSI.
-    double_smoothed = (
-        delta.ewm(span=25, adjust=False).mean()
-        .ewm(span=13, adjust=False).mean()
+    # Donchian usa las velas anteriores, sin incluir la actual.
+    data["donchian_high"] = high.rolling(20).max().shift(1)
+    data["donchian_low"] = low.rolling(20).min().shift(1)
+
+    data["zscore"] = (
+        (close - close.rolling(30).mean())
+        / close.rolling(30).std(ddof=0).replace(0, np.nan)
     )
 
-    abs_smoothed = (
-        delta.abs().ewm(span=25, adjust=False).mean()
-        .ewm(span=13, adjust=False).mean()
+    data["volatility"] = close.pct_change().rolling(20).std()
+
+    data["efficiency"] = (
+        (close - close.shift(10)).abs()
+        / close.diff().abs().rolling(10).sum().replace(0, np.nan)
     )
 
-    d["tsi"] = (
-        100 * double_smoothed
-        / abs_smoothed.replace(0, np.nan)
-    )
-
-    # Donchian.
-    d["donchian_high"] = high.rolling(20).max()
-    d["donchian_low"] = low.rolling(20).min()
-
-    # Keltner.
-    d["keltner_mid"] = close.ewm(
-        span=20,
-        adjust=False,
-    ).mean()
-
-    d["keltner_upper"] = (
-        d["keltner_mid"] + 2 * d["atr"]
-    )
-
-    d["keltner_lower"] = (
-        d["keltner_mid"] - 2 * d["atr"]
-    )
-
-    # VWAP aproximado: Forex no siempre entrega volumen real.
-    typical_price = (high + low + close) / 3
-    volume = d["volume"].replace(0, np.nan)
-
-    d["vwap"] = (
-        (typical_price * volume).rolling(50).sum()
-        / volume.rolling(50).sum()
-    )
-
-    # Parabolic SAR simplificado.
-    # Se usa como referencia de tendencia, no como SAR institucional.
-    d["sar"] = np.where(
-        close >= close.shift(1),
-        low.rolling(5).min(),
-        high.rolling(5).max(),
-    )
-
-    # Ichimoku.
-    tenkan = (
-        high.rolling(9).max()
-        + low.rolling(9).min()
-    ) / 2
-
-    kijun = (
-        high.rolling(26).max()
-        + low.rolling(26).min()
-    ) / 2
-
-    d["ichimoku_tenkan"] = tenkan
-    d["ichimoku_kijun"] = kijun
-
-    d["ichimoku_a"] = (tenkan + kijun) / 2
-
-    d["ichimoku_b"] = (
-        high.rolling(52).max()
-        + low.rolling(52).min()
-    ) / 2
-
-    # Heikin Ashi.
-    d["ha_close"] = (
-        open_price + high + low + close
-    ) / 4
-
-    ha_open = pd.Series(index=d.index, dtype=float)
-
-    ha_open.iloc[0] = (
-        open_price.iloc[0] + close.iloc[0]
-    ) / 2
-
-    for i in range(1, len(d)):
-        ha_open.iloc[i] = (
-            ha_open.iloc[i - 1] + d["ha_close"].iloc[i - 1]
-        ) / 2
-
-    d["ha_open"] = ha_open
-
-    # Estadistica.
-    returns = close.pct_change()
-
-    d["volatility"] = returns.rolling(20).std()
-    d["zscore"] = (
-        close - close.rolling(20).mean()
-    ) / close.rolling(20).std().replace(0, np.nan)
-
-    d["regression_slope"] = close.rolling(20).apply(
+    data["regression_slope"] = close.rolling(20).apply(
         lambda x: np.polyfit(np.arange(len(x)), x, 1)[0],
         raw=True,
     )
 
-    d["autocorrelation"] = returns.rolling(30).apply(
-        lambda x: pd.Series(x).autocorr(lag=1),
-        raw=True,
+    # Heikin Ashi.
+    data["heikin_close"] = (
+        data["open"] + high + low + close
+    ) / 4
+
+    data["heikin_open"] = (
+        data["open"].shift(1) + close.shift(1)
+    ) / 2
+
+    data["heikin_open"] = data["heikin_open"].fillna(
+        (data["open"] + close) / 2
     )
 
-    # Eficiencia direccional.
-    movement = close.diff().abs().rolling(20).sum()
+    # Ichimoku simplificado.
+    data["tenkan"] = (
+        high.rolling(9).max() + low.rolling(9).min()
+    ) / 2
 
-    d["efficiency"] = (
-        (close - close.shift(20)).abs()
-        / movement.replace(0, np.nan)
-    )
+    data["kijun"] = (
+        high.rolling(26).max() + low.rolling(26).min()
+    ) / 2
 
-    return d.replace([np.inf, -np.inf], np.nan)
+    data["senkou_a"] = (
+        data["tenkan"] + data["kijun"]
+    ) / 2
+
+    data["senkou_b"] = (
+        high.rolling(52).max() + low.rolling(52).min()
+    ) / 2
+
+    return data.replace([np.inf, -np.inf], np.nan)
 
 
 # ============================================================
-# 6. PATRONES DE VELAS Y PRICE ACTION
+# PRICE ACTION
 # ============================================================
 
-def candle_analysis(df):
-    last = df.iloc[-1]
+def candle_patterns(df):
+    current = df.iloc[-1]
     previous = df.iloc[-2]
 
-    body = abs(last["close"] - last["open"])
-    candle_range = max(last["high"] - last["low"], 1e-12)
+    body = abs(current["close"] - current["open"])
+    candle_range = max(current["high"] - current["low"], 1e-12)
 
-    upper_wick = (
-        last["high"] - max(last["open"], last["close"])
+    upper_wick = current["high"] - max(
+        current["open"],
+        current["close"],
     )
 
-    lower_wick = (
-        min(last["open"], last["close"]) - last["low"]
-    )
+    lower_wick = min(
+        current["open"],
+        current["close"],
+    ) - current["low"]
 
-    body_ratio = body / candle_range
-    upper_ratio = upper_wick / candle_range
-    lower_ratio = lower_wick / candle_range
-
-    score = 0.0
-    patterns = []
-
-    bullish = last["close"] > last["open"]
-    bearish = last["close"] < last["open"]
-
-    previous_bearish = previous["close"] < previous["open"]
-    previous_bullish = previous["close"] > previous["open"]
-
-    # Envolvente alcista.
-    if (
-        bullish
-        and previous_bearish
-        and last["close"] >= previous["open"]
-        and last["open"] <= previous["close"]
-    ):
-        score += 0.8
-        patterns.append("Envolvente alcista")
-
-    # Envolvente bajista.
-    if (
-        bearish
-        and previous_bullish
-        and last["open"] >= previous["close"]
-        and last["close"] <= previous["open"]
-    ):
-        score -= 0.8
-        patterns.append("Envolvente bajista")
-
-    # Pin bar y martillo.
-    if lower_ratio > 0.60 and body_ratio < 0.35:
-        score += 0.65
-        patterns.append("Rechazo inferior / martillo")
-
-    if upper_ratio > 0.60 and body_ratio < 0.35:
-        score -= 0.65
-        patterns.append("Rechazo superior / estrella fugaz")
-
-    # Doji.
-    if body_ratio < 0.10:
-        patterns.append("Doji: indecision")
-
-    # Marubozu aproximado.
-    if body_ratio > 0.85:
-        if bullish:
-            score += 0.55
-            patterns.append("Marubozu alcista")
-        elif bearish:
-            score -= 0.55
-            patterns.append("Marubozu bajista")
-
-    # Inside bar.
-    if (
-        last["high"] < previous["high"]
-        and last["low"] > previous["low"]
-    ):
-        patterns.append("Inside bar")
-
-    # Outside bar.
-    if (
-        last["high"] > previous["high"]
-        and last["low"] < previous["low"]
-    ):
-        patterns.append("Outside bar")
-
-    return clamp(score), patterns
+    return {
+        "bullish_engulfing": (
+            previous["close"] < previous["open"]
+            and current["close"] > current["open"]
+            and current["open"] <= previous["close"]
+            and current["close"] >= previous["open"]
+        ),
+        "bearish_engulfing": (
+            previous["close"] > previous["open"]
+            and current["close"] < current["open"]
+            and current["open"] >= previous["close"]
+            and current["close"] <= previous["open"]
+        ),
+        "bullish_pin": (
+            lower_wick > body * 2
+            and lower_wick > upper_wick * 1.5
+            and current["close"] > current["open"]
+        ),
+        "bearish_pin": (
+            upper_wick > body * 2
+            and upper_wick > lower_wick * 1.5
+            and current["close"] < current["open"]
+        ),
+        "doji": body / candle_range < 0.10,
+        "inside_bar": (
+            current["high"] < previous["high"]
+            and current["low"] > previous["low"]
+        ),
+        "outside_bar": (
+            current["high"] > previous["high"]
+            and current["low"] < previous["low"]
+        ),
+        "bullish_marubozu": (
+            current["close"] > current["open"]
+            and upper_wick / candle_range < 0.08
+            and lower_wick / candle_range < 0.08
+        ),
+        "bearish_marubozu": (
+            current["close"] < current["open"]
+            and upper_wick / candle_range < 0.08
+            and lower_wick / candle_range < 0.08
+        ),
+    }
 
 
 # ============================================================
-# 7. ESTRUCTURA, LIQUIDEZ Y NIVELES
+# ESTRUCTURA Y LIQUIDEZ INFERIDA
 # ============================================================
 
-def structure_analysis(df):
-    close = df["close"]
+def analyze_structure(df):
     high = df["high"]
     low = df["low"]
+    current = df.iloc[-1]
 
-    last = df.iloc[-1]
+    previous_high = high.iloc[-21:-1].max()
+    previous_low = low.iloc[-21:-1].min()
 
-    recent_high = high.iloc[-31:-1].max()
-    recent_low = low.iloc[-31:-1].min()
+    atr = safe_float(current["atr"])
 
-    score = 0.0
-    notes = []
+    if atr <= 0:
+        atr = max(
+            safe_float(current["high"] - current["low"]),
+            1e-8,
+        )
 
-    if last["close"] > recent_high:
-        score += 0.8
-        notes.append("Ruptura de maximo reciente / BOS alcista")
+    recent_high = high.tail(50).max()
+    recent_low = low.tail(50).min()
+    midpoint = (recent_high + recent_low) / 2
 
-    elif last["close"] < recent_low:
-        score -= 0.8
-        notes.append("Ruptura de minimo reciente / BOS bajista")
-
-    # Barrido de liquidez.
-    if last["high"] > recent_high and last["close"] < recent_high:
-        score -= 0.7
-        notes.append("Posible barrido de liquidez superior")
-
-    if last["low"] < recent_low and last["close"] > recent_low:
-        score += 0.7
-        notes.append("Posible barrido de liquidez inferior")
-
-    # Equal highs y equal lows aproximados.
-    tolerance = max(
-        safe_float(last["atr"]) * 0.15,
-        abs(safe_float(last["close"])) * 0.00001,
-    )
-
-    highs = high.iloc[-30:-1]
-    lows = low.iloc[-30:-1]
-
-    if (abs(highs - recent_high) <= tolerance).sum() >= 2:
-        notes.append("Posibles equal highs")
-
-    if (abs(lows - recent_low) <= tolerance).sum() >= 2:
-        notes.append("Posibles equal lows")
-
-    # Zonas de oferta y demanda aproximadas.
-    if last["close"] <= recent_low + tolerance * 3:
-        notes.append("Precio cerca de zona de demanda")
-
-    if last["close"] >= recent_high - tolerance * 3:
-        notes.append("Precio cerca de zona de oferta")
-
-    # CHOCH aproximado.
-    if (
-        close.iloc[-2] < close.iloc[-10]
-        and last["close"] > close.iloc[-5]
-    ):
-        notes.append("Posible cambio de caracter alcista")
-
-    elif (
-        close.iloc[-2] > close.iloc[-10]
-        and last["close"] < close.iloc[-5]
-    ):
-        notes.append("Posible cambio de caracter bajista")
-
-    # FVG de tres velas.
-    if len(df) >= 3:
-        if df["low"].iloc[-1] > df["high"].iloc[-3]:
-            notes.append("Posible FVG alcista")
-
-        if df["high"].iloc[-1] < df["low"].iloc[-3]:
-            notes.append("Posible FVG bajista")
-
-    # Fibonacci del ultimo movimiento.
-    swing_high = high.iloc[-50:].max()
-    swing_low = low.iloc[-50:].min()
-    distance = swing_high - swing_low
-
-    if distance > 0:
-        fib_382 = swing_high - distance * 0.382
-        fib_500 = swing_high - distance * 0.500
-        fib_618 = swing_high - distance * 0.618
-
-        if min(
-            abs(last["close"] - fib_382),
-            abs(last["close"] - fib_500),
-            abs(last["close"] - fib_618),
-        ) < safe_float(last["atr"]) * 0.25:
-            notes.append("Precio cerca de retroceso Fibonacci")
-
-    return clamp(score), notes
+    return {
+        "bos_bullish": current["close"] > previous_high,
+        "bos_bearish": current["close"] < previous_low,
+        "sweep_high": (
+            current["high"] > previous_high
+            and current["close"] < previous_high
+        ),
+        "sweep_low": (
+            current["low"] < previous_low
+            and current["close"] > previous_low
+        ),
+        "bullish_fvg": (
+            df["low"].iloc[-1] > df["high"].iloc[-3]
+        ),
+        "bearish_fvg": (
+            df["high"].iloc[-1] < df["low"].iloc[-3]
+        ),
+        "premium": current["close"] > midpoint,
+        "discount": current["close"] < midpoint,
+        "support": safe_float(recent_low),
+        "resistance": safe_float(recent_high),
+    }
 
 
 # ============================================================
-# 8. REGIMEN DE MERCADO
+# REGIMEN
 # ============================================================
 
 def detect_regime(df):
-    last = df.iloc[-1]
+    row = df.iloc[-1]
 
-    adx = safe_float(last["adx"])
-    atr = safe_float(last["atr"])
-    close = safe_float(last["close"])
-    efficiency = safe_float(last["efficiency"])
-    volatility = safe_float(last["volatility"])
+    adx = safe_float(row["adx"])
+    atr = safe_float(row["atr"])
+    close = safe_float(row["close"])
+    efficiency = safe_float(row["efficiency"])
+    volatility = safe_float(row["volatility"])
 
-    atr_percent = atr / close if close else 0
+    if close <= 0 or atr <= 0:
+        return "DATOS INSUFICIENTES"
 
-    if not np.isfinite(adx) or not np.isfinite(atr):
-        return "Transicion / datos incompletos"
+    if adx >= 25 and efficiency >= 0.25:
+        if row["ema_20"] > row["ema_50"]:
+            return "TENDENCIA ALCISTA"
+        if row["ema_20"] < row["ema_50"]:
+            return "TENDENCIA BAJISTA"
 
-    if atr_percent > 0.004:
-        volatility_state = "Volatilidad alta"
-    else:
-        volatility_state = "Volatilidad normal o baja"
+    if adx < 18 and atr / close < 0.0015:
+        return "RANGO / BAJA VOLATILIDAD"
 
-    if adx >= 25 and efficiency > 0.30:
-        direction = (
-            "Tendencia alcista"
-            if last["ema20"] > last["ema50"]
-            else "Tendencia bajista"
-        )
-
-        return f"{direction}; {volatility_state}"
-
-    if adx < 18 and efficiency < 0.25:
-        return f"Mercado lateral; {volatility_state}"
+    if adx < 18:
+        return "LATERAL"
 
     if volatility > 0.002:
-        return f"Regimen de transicion; {volatility_state}"
+        return "VOLATILIDAD ELEVADA"
 
-    return f"Regimen mixto; {volatility_state}"
-
-
-# ============================================================
-# 9. PUNTUACION POR FAMILIAS
-# ============================================================
-
-def trend_score(df):
-    x = df.iloc[-1]
-
-    score = 0.0
-
-    if x["ema9"] > x["ema20"]:
-        score += 0.25
-    else:
-        score -= 0.25
-
-    if x["ema20"] > x["ema50"]:
-        score += 0.30
-    else:
-        score -= 0.30
-
-    if x["ema50"] > x["ema200"]:
-        score += 0.25
-    else:
-        score -= 0.25
-
-    if x["macd"] > x["macd_signal"]:
-        score += 0.25
-    else:
-        score -= 0.25
-
-    if x["plus_di"] > x["minus_di"]:
-        score += 0.20
-    else:
-        score -= 0.20
-
-    if x["close"] > x["ichimoku_kijun"]:
-        score += 0.15
-    else:
-        score -= 0.15
-
-    return clamp(score)
-
-
-def momentum_score(df):
-    x = df.iloc[-1]
-
-    score = 0.0
-
-    if x["rsi"] > 55:
-        score += 0.35
-    elif x["rsi"] < 45:
-        score -= 0.35
-
-    if x["macd_hist"] > 0:
-        score += 0.30
-    elif x["macd_hist"] < 0:
-        score -= 0.30
-
-    if x["stoch_k"] > x["stoch_d"]:
-        score += 0.20
-    else:
-        score -= 0.20
-
-    if x["tsi"] > 0:
-        score += 0.20
-    elif x["tsi"] < 0:
-        score -= 0.20
-
-    if x["roc"] > 0:
-        score += 0.15
-    elif x["roc"] < 0:
-        score -= 0.15
-
-    return clamp(score)
-
-
-def reversion_score(df):
-    x = df.iloc[-1]
-
-    score = 0.0
-
-    if x["rsi"] < 30:
-        score += 0.65
-    elif x["rsi"] > 70:
-        score -= 0.65
-
-    if x["williams"] < -80:
-        score += 0.35
-    elif x["williams"] > -20:
-        score -= 0.35
-
-    if x["cci"] < -100:
-        score += 0.25
-    elif x["cci"] > 100:
-        score -= 0.25
-
-    if x["close"] < x["bb_lower"]:
-        score += 0.50
-    elif x["close"] > x["bb_upper"]:
-        score -= 0.50
-
-    return clamp(score)
-
-
-def breakout_score(df):
-    x = df.iloc[-1]
-    previous = df.iloc[-2]
-
-    score = 0.0
-
-    if x["close"] > previous["high"]:
-        score += 0.35
-
-    if x["close"] < previous["low"]:
-        score -= 0.35
-
-    if x["close"] > x["donchian_high"]:
-        score += 0.65
-
-    if x["close"] < x["donchian_low"]:
-        score -= 0.65
-
-    if x["atr"] > df["atr"].rolling(30).mean().iloc[-1]:
-        score *= 1.15
-
-    return clamp(score)
-
-
-def statistical_score(df):
-    x = df.iloc[-1]
-
-    score = 0.0
-
-    slope = safe_float(x["regression_slope"])
-    close = safe_float(x["close"])
-
-    if close:
-        normalized_slope = slope / close * 10000
-        score += clamp(normalized_slope / 2)
-
-    zscore = safe_float(x["zscore"])
-
-    if zscore > 1.5:
-        score += 0.25
-    elif zscore < -1.5:
-        score -= 0.25
-
-    if safe_float(x["efficiency"]) > 0.35:
-        if x["close"] > x["ema20"]:
-            score += 0.20
-        else:
-            score -= 0.20
-
-    return clamp(score)
-
-
-def multi_timeframe_score(scores):
-    weights = {
-        "M30": 0.30,
-        "M15": 0.25,
-        "M5": 0.25,
-        "M1": 0.20,
-    }
-
-    total = 0.0
-    weight_total = 0.0
-
-    for timeframe, weight in weights.items():
-        if timeframe in scores:
-            total += scores[timeframe] * weight
-            weight_total += weight
-
-    if weight_total == 0:
-        return 0.0
-
-    return clamp(total / weight_total)
+    return "TRANSICION / MIXTO"
 
 
 # ============================================================
-# 10. ANALISIS COMPLETO
+# PUNTUACION DE FAMILIAS
+# ============================================================
+
+def score_trend(df):
+    row = df.iloc[-1]
+    score = 0
+
+    pairs = [
+        ("ema_9", "ema_20"),
+        ("ema_20", "ema_50"),
+        ("ema_50", "ema_200"),
+    ]
+
+    for fast, slow in pairs:
+        score += 1 if row[fast] > row[slow] else -1
+
+    score += 1 if row["macd"] > row["macd_signal"] else -1
+    score += 1 if row["plus_di"] > row["minus_di"] else -1
+    score += 1 if row["tenkan"] > row["kijun"] else -1
+    score += 1 if row["heikin_close"] > row["heikin_open"] else -1
+
+    return score / 7
+
+
+def score_momentum(df):
+    row = df.iloc[-1]
+    score = 0
+
+    if row["rsi_14"] > 55:
+        score += 1
+    elif row["rsi_14"] < 45:
+        score -= 1
+
+    if row["rsi_7"] > 55:
+        score += 1
+    elif row["rsi_7"] < 45:
+        score -= 1
+
+    score += 1 if row["macd_hist"] > 0 else -1
+    score += 1 if row["stoch_k"] > row["stoch_d"] else -1
+
+    if row["cci"] > 50:
+        score += 1
+    elif row["cci"] < -50:
+        score -= 1
+
+    if row["roc"] > 0:
+        score += 1
+    elif row["roc"] < 0:
+        score -= 1
+
+    if row["momentum"] > 0:
+        score += 1
+    elif row["momentum"] < 0:
+        score -= 1
+
+    return score / 7
+
+
+def score_reversion(df):
+    row = df.iloc[-1]
+    score = 0
+
+    if row["close"] < row["bb_lower"]:
+        score += 1
+    elif row["close"] > row["bb_upper"]:
+        score -= 1
+
+    if row["rsi_14"] < 30:
+        score += 1
+    elif row["rsi_14"] > 70:
+        score -= 1
+
+    if row["williams_r"] < -80:
+        score += 1
+    elif row["williams_r"] > -20:
+        score -= 1
+
+    if row["zscore"] < -1.5:
+        score += 1
+    elif row["zscore"] > 1.5:
+        score -= 1
+
+    return score / 4
+
+
+def score_breakout(df):
+    row = df.iloc[-1]
+    score = 0
+
+    if row["close"] > row["donchian_high"]:
+        score += 1
+    elif row["close"] < row["donchian_low"]:
+        score -= 1
+
+    if row["close"] > row["bb_upper"]:
+        score += 1
+    elif row["close"] < row["bb_lower"]:
+        score -= 1
+
+    score += 1 if row["macd_hist"] > 0 else -1
+
+    median_atr = df["atr"].tail(30).median()
+
+    if row["atr"] > median_atr:
+        score += 0.5
+    else:
+        score -= 0.5
+
+    return score / 3.5
+
+
+def score_price_action(df):
+    patterns = candle_patterns(df)
+    score = 0
+
+    if patterns["bullish_engulfing"]:
+        score += 2
+    if patterns["bearish_engulfing"]:
+        score -= 2
+    if patterns["bullish_pin"]:
+        score += 1
+    if patterns["bearish_pin"]:
+        score -= 1
+    if patterns["bullish_marubozu"]:
+        score += 1
+    if patterns["bearish_marubozu"]:
+        score -= 1
+
+    return score / 4, patterns
+
+
+def score_structure(df):
+    structure = analyze_structure(df)
+    score = 0
+
+    if structure["bos_bullish"]:
+        score += 2
+    if structure["bos_bearish"]:
+        score -= 2
+    if structure["sweep_low"]:
+        score += 1
+    if structure["sweep_high"]:
+        score -= 1
+    if structure["bullish_fvg"]:
+        score += 0.5
+    if structure["bearish_fvg"]:
+        score -= 0.5
+    if structure["discount"]:
+        score += 0.5
+    if structure["premium"]:
+        score -= 0.5
+
+    return score / 4, structure
+
+
+# ============================================================
+# MULTITEMPORAL
+# ============================================================
+
+def multi_timeframe_score(frames):
+    values = []
+
+    for timeframe in ["M15", "M5", "M1"]:
+        if timeframe not in frames:
+            continue
+
+        df = calculate_indicators(frames[timeframe])
+        row = df.iloc[-1]
+
+        direction = 0
+
+        if row["ema_20"] > row["ema_50"]:
+            direction += 1
+        elif row["ema_20"] < row["ema_50"]:
+            direction -= 1
+
+        if row["macd_hist"] > 0:
+            direction += 1
+        elif row["macd_hist"] < 0:
+            direction -= 1
+
+        values.append(direction / 2)
+
+    return float(np.mean(values)) if values else 0.0
+
+
+# ============================================================
+# MOTOR DE ANALISIS ADAPTATIVO
 # ============================================================
 
 def analyze_market(frames, selected_timeframe):
-    main = frames[selected_timeframe]
+    df = calculate_indicators(frames[selected_timeframe])
 
-    last = main.iloc[-1]
+    if len(df) < MIN_CANDLES:
+        raise RuntimeError("Historial insuficiente.")
 
-    regime = detect_regime(main)
+    row = df.iloc[-1]
 
-    trend = trend_score(main)
-    momentum = momentum_score(main)
-    reversion = reversion_score(main)
-    breakout = breakout_score(main)
-    statistics = statistical_score(main)
+    required = [
+        row["close"],
+        row["ema_20"],
+        row["ema_50"],
+        row["rsi_14"],
+        row["atr"],
+        row["macd"],
+        row["donchian_high"],
+    ]
 
-    price_action, patterns = candle_analysis(main)
-    structure, structure_notes = structure_analysis(main)
+    if any(pd.isna(value) for value in required):
+        raise RuntimeError("Indicadores incompletos.")
 
-    timeframe_scores = {}
+    trend = score_trend(df)
+    momentum = score_momentum(df)
+    reversion = score_reversion(df)
+    breakout = score_breakout(df)
 
-    for tf in ["M1", "M5", "M15", "M30"]:
-        if tf in frames:
-            timeframe_scores[tf] = trend_score(frames[tf])
+    price_action, patterns = score_price_action(df)
+    structure_score, structure = score_structure(df)
 
-    mtf = multi_timeframe_score(timeframe_scores)
+    mtf = multi_timeframe_score(frames)
+    regime = detect_regime(df)
 
-    # Pesos iniciales del diseño.
-    # No son pesos optimizados mediante backtesting.
     weights = {
         "trend": 0.18,
         "momentum": 0.14,
@@ -1004,337 +862,163 @@ def analyze_market(frames, selected_timeframe):
         "reversion": 0.10,
         "breakout": 0.10,
         "mtf": 0.12,
-        "statistics": 0.06,
+        "regime": 0.06,
     }
 
-    scores = {
+    if "TENDENCIA" in regime:
+        weights["trend"] += 0.04
+        weights["reversion"] -= 0.04
+
+    if "LATERAL" in regime or "RANGO" in regime:
+        weights["reversion"] += 0.04
+        weights["breakout"] -= 0.04
+
+    family_scores = {
         "trend": trend,
         "momentum": momentum,
         "price_action": price_action,
-        "structure": structure,
+        "structure": structure_score,
         "reversion": reversion,
         "breakout": breakout,
         "mtf": mtf,
-        "statistics": statistics,
+        "regime": (
+            1 if "ALCISTA" in regime
+            else -1 if "BAJISTA" in regime
+            else 0
+        ),
     }
 
-    # Ajuste por regimen.
-    if "lateral" in regime.lower():
-        weights["reversion"] += 0.06
-        weights["trend"] -= 0.03
-        weights["breakout"] -= 0.03
-
-    elif "tendencia" in regime.lower():
-        weights["trend"] += 0.05
-        weights["momentum"] += 0.03
-        weights["reversion"] -= 0.04
-        weights["breakout"] -= 0.04
-
-    # Normalizacion.
-    total_weight = sum(weights.values())
-
-    for key in weights:
-        weights[key] /= total_weight
-
     initial_score = sum(
-        scores[key] * weights[key]
-        for key in scores
+        family_scores[name] * weights[name]
+        for name in weights
     )
 
-    # Estrategia libre adaptativa:
-    # se prueban combinaciones alternativas cuando hay poca claridad.
-    adaptive_candidates = [
-        initial_score,
-        0.45 * trend + 0.30 * mtf + 0.25 * momentum,
-        0.40 * price_action + 0.35 * structure + 0.25 * momentum,
-        0.45 * reversion + 0.30 * price_action + 0.25 * statistics,
-        0.40 * breakout + 0.35 * trend + 0.25 * momentum,
-        0.50 * mtf + 0.30 * structure + 0.20 * trend,
+    candidates = [
+        (
+            "TENDENCIA + MOMENTUM",
+            trend * 0.55 + momentum * 0.45,
+        ),
+        (
+            "PRICE ACTION + ESTRUCTURA",
+            price_action * 0.55 + structure_score * 0.45,
+        ),
+        (
+            "REVERSIÓN + MOMENTUM",
+            reversion * 0.55 + momentum * 0.45,
+        ),
+        (
+            "RUPTURA + TENDENCIA",
+            breakout * 0.55 + trend * 0.45,
+        ),
+        (
+            "MULTITEMPORAL + TENDENCIA",
+            mtf * 0.55 + trend * 0.45,
+        ),
+        (
+            "CONFLUENCIA GLOBAL",
+            initial_score,
+        ),
     ]
 
-    # Se compara la direccion y se penalizan desacuerdos.
-    positive = sum(1 for x in adaptive_candidates if x > 0.10)
-    negative = sum(1 for x in adaptive_candidates if x < -0.10)
-
-    adaptive_score = float(np.median(adaptive_candidates))
-
-    # Analisis contrario: buscar señales opuestas.
-    opposite_evidence = (
-        abs(min(0, trend))
-        + abs(min(0, momentum))
-        + abs(min(0, price_action))
-        + abs(min(0, structure))
-        if adaptive_score > 0
-        else (
-            max(0, trend)
-            + max(0, momentum)
-            + max(0, price_action)
-            + max(0, structure)
-        )
+    best_name, best_score = max(
+        candidates,
+        key=lambda item: abs(item[1]),
     )
 
-    agreement = max(positive, negative) / len(adaptive_candidates)
+    final_score = initial_score * 0.60 + best_score * 0.40
 
-    # No se afirma que esto sea una probabilidad de ganar.
-    technical_quality = (
-        abs(adaptive_score) * 65
-        + agreement * 25
-        - min(opposite_evidence, 2) * 5
+    bullish_evidence = sum(
+        max(value, 0)
+        for value in family_scores.values()
     )
 
-    technical_quality = max(
-        1,
-        min(95, round(technical_quality)),
+    bearish_evidence = sum(
+        max(-value, 0)
+        for value in family_scores.values()
     )
 
-    # Siempre se entrega la direccion mejor respaldada
-    # cuando los datos son validos.
-    direction = "CALL" if adaptive_score >= 0 else "PUT"
-
-    confirmations = []
-
-    for name, value in scores.items():
-        if direction == "CALL" and value > 0.15:
-            confirmations.append(name)
-
-        elif direction == "PUT" and value < -0.15:
-            confirmations.append(name)
-
-    contradictions = []
-
-    for name, value in scores.items():
-        if direction == "CALL" and value < -0.15:
-            contradictions.append(name)
-
-        elif direction == "PUT" and value > 0.15:
-            contradictions.append(name)
-
-    # Soportes y resistencias aproximados.
-    support = main["low"].iloc[-30:].min()
-    resistance = main["high"].iloc[-30:].max()
-
-    # Distancia normalizada por ATR.
-    atr = safe_float(last["atr"])
-    price = safe_float(last["close"])
-
-    if atr > 0:
-        support_distance = (price - support) / atr
-        resistance_distance = (resistance - price) / atr
+    if final_score >= 0:
+        direction = "CALL"
+        opposing = bearish_evidence
+        supporting = bullish_evidence
     else:
-        support_distance = 0
-        resistance_distance = 0
+        direction = "PUT"
+        opposing = bullish_evidence
+        supporting = bearish_evidence
+
+    total = supporting + opposing
+
+    opposition_ratio = (
+        opposing / total if total > 0 else 0.5
+    )
+
+    final_score *= max(
+        0.50,
+        1 - opposition_ratio * 0.45,
+    )
+
+    if abs(final_score) < 0.000001:
+        ema_direction = row["ema_9"] - row["ema_50"]
+
+        if ema_direction > 0:
+            direction = "CALL"
+        elif ema_direction < 0:
+            direction = "PUT"
+        else:
+            direction = (
+                "CALL"
+                if row["close"] >= row["open"]
+                else "PUT"
+            )
+
+    strength = abs(final_score)
+
+    if strength >= 0.45:
+        quality = "CONFLUENCIA RELATIVAMENTE ALTA"
+    elif strength >= 0.25:
+        quality = "CONFLUENCIA MODERADA"
+    else:
+        quality = "CONFLUENCIA DÉBIL"
 
     return {
         "direction": direction,
-        "score": adaptive_score,
-        "quality": technical_quality,
+        "score": final_score,
+        "quality": quality,
         "regime": regime,
-        "confirmations": confirmations,
-        "contradictions": contradictions,
+        "strategy": best_name,
+        "families": family_scores,
         "patterns": patterns,
-        "structure_notes": structure_notes,
-        "support": support,
-        "resistance": resistance,
-        "support_distance": support_distance,
-        "resistance_distance": resistance_distance,
-        "rsi": safe_float(last["rsi"]),
-        "adx": safe_float(last["adx"]),
-        "atr": atr,
-        "price": price,
-        "adaptive_candidates": adaptive_candidates,
-        "opposite_evidence": opposite_evidence,
-        "timeframe_scores": timeframe_scores,
+        "structure": structure,
+        "opposition": opposition_ratio,
+        "price": safe_float(row["close"]),
+        "atr": safe_float(row["atr"]),
+        "rsi": safe_float(row["rsi_14"]),
+        "adx": safe_float(row["adx"]),
     }
 
 
 # ============================================================
-# 11. OBTENER MARCOS TEMPORALES
+# BOTONES TELEGRAM
 # ============================================================
 
-async def get_analysis_frames(session, symbol, selected_timeframe):
-    # Se consultan M1, M5 y M15.
-    # M10 y M30 se construyen agregando velas M1 o M5.
-    tasks = [
-        get_candles(session, symbol, "1min", 500),
-        get_candles(session, symbol, "5min", 500),
-        get_candles(session, symbol, "15min", 300),
-    ]
+def pairs_keyboard(pairs):
+    buttons = []
+    visible = pairs[:30]
 
-    results = await asyncio.gather(
-        *tasks,
-        return_exceptions=True,
-    )
-
-    m1, m5, m15 = results
-
-    frames = {}
-
-    if not isinstance(m1, Exception):
-        frames["M1"] = calculate_indicators(m1)
-        frames["M10"] = calculate_indicators(
-            resample_candles(m1, 10)
-        )
-
-    if not isinstance(m5, Exception):
-        frames["M5"] = calculate_indicators(m5)
-        frames["M30"] = calculate_indicators(
-            resample_candles(m5, 30)
-        )
-
-    if not isinstance(m15, Exception):
-        frames["M15"] = calculate_indicators(m15)
-
-    if selected_timeframe not in frames:
-        raise RuntimeError(
-            f"No se pudieron obtener suficientes datos para {selected_timeframe}."
-        )
-
-    for tf in list(frames):
-        if len(frames[tf]) < MIN_CANDLES:
-            if tf == selected_timeframe:
-                raise RuntimeError(
-                    f"No hay suficientes velas cerradas para {tf}."
-                )
-            del frames[tf]
-
-    return frames
-
-
-# ============================================================
-# 12. MENSAJE DE RESULTADO
-# ============================================================
-
-def build_signal_message(symbol, timeframe, result):
-    direction = result["direction"]
-
-    entry = next_candle_time(timeframe)
-    expiry = entry + timedelta(
-        minutes=interval_minutes(timeframe)
-    )
-
-    confirmations = (
-        ", ".join(result["confirmations"])
-        if result["confirmations"]
-        else "Confirmaciones tecnicas limitadas"
-    )
-
-    contradictions = (
-        ", ".join(result["contradictions"])
-        if result["contradictions"]
-        else "No se detectaron contradicciones fuertes"
-    )
-
-    patterns = (
-        ", ".join(result["patterns"])
-        if result["patterns"]
-        else "Sin patron de vela destacado"
-    )
-
-    structure = (
-        "; ".join(result["structure_notes"])
-        if result["structure_notes"]
-        else "Sin evento estructural destacado"
-    )
-
-    timeframe_context = "\n".join(
-        f"• {tf}: {value:+.2f}"
-        for tf, value in result["timeframe_scores"].items()
-    )
-
-    if result["quality"] >= 75:
-        quality_label = "Confluencia tecnica alta"
-    elif result["quality"] >= 55:
-        quality_label = "Confluencia tecnica moderada"
-    else:
-        quality_label = "Confluencia tecnica baja"
-
-    return (
-        f"📊 ANALISIS FOREX\n\n"
-        f"Par: {symbol}\n"
-        f"Temporalidad: {timeframe}\n"
-        f"Precio de referencia: {result['price']}\n\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"📣 DIRECCION: {direction}\n"
-        f"━━━━━━━━━━━━━━━━━━\n\n"
-        f"🕒 Entrada estimada: {format_time(entry)}\n"
-        f"⏳ Vencimiento estimado: {format_time(expiry)}\n\n"
-        f"📈 Calidad tecnica: {result['quality']}/95\n"
-        f"{quality_label}\n"
-        f"⚠️ No representa una probabilidad de acierto.\n\n"
-        f"🌐 Regimen: {result['regime']}\n"
-        f"RSI: {result['rsi']:.2f}\n"
-        f"ADX: {result['adx']:.2f}\n"
-        f"ATR: {result['atr']:.6f}\n\n"
-        f"✅ Familias a favor:\n{confirmations}\n\n"
-        f"🔍 Analisis contrario:\n{contradictions}\n\n"
-        f"🕯 Price Action:\n{patterns}\n\n"
-        f"🏗 Estructura y liquidez:\n{structure}\n\n"
-        f"📍 Soporte aproximado: {result['support']:.6f}\n"
-        f"📍 Resistencia aproximada: {result['resistance']:.6f}\n"
-        f"Distancia soporte/ATR: {result['support_distance']:.2f}\n"
-        f"Distancia resistencia/ATR: {result['resistance_distance']:.2f}\n\n"
-        f"🧭 Contexto multitemporal:\n{timeframe_context}\n\n"
-        f"🧠 Estrategia libre adaptativa:\n"
-        f"Se compararon {len(result['adaptive_candidates'])} combinaciones.\n"
-        f"Puntuacion direccional: {result['score']:+.3f}\n"
-        f"Evidencia contraria: {result['opposite_evidence']:.2f}\n\n"
-        f"⚠️ IMPORTANTE:\n"
-        f"Las cotizaciones de Twelve Data pueden diferir de Quotex. "
-        f"Comprueba el precio y el horario antes de utilizar la señal. "
-        f"Forex implica riesgo y no hay garantia de resultados."
-    )
-
-
-# ============================================================
-# 13. INTERFAZ DE TELEGRAM
-# ============================================================
-
-def pair_keyboard(pairs, page=0):
-    start = page * MAX_PAIRS_PER_PAGE
-    end = start + MAX_PAIRS_PER_PAGE
-
-    visible = pairs[start:end]
-
-    keyboard = []
-
-    for i in range(0, len(visible), 2):
+    for index in range(0, len(visible), 2):
         row = []
 
-        for j in range(i, min(i + 2, len(visible))):
-            symbol = visible[j]
-            index = start + j
-
+        for symbol in visible[index:index + 2]:
             row.append(
                 InlineKeyboardButton(
                     symbol,
-                    callback_data=f"PAIR:{index}",
+                    callback_data=f"PAIR:{symbol}",
                 )
             )
 
-        keyboard.append(row)
+        buttons.append(row)
 
-    navigation = []
-
-    if page > 0:
-        navigation.append(
-            InlineKeyboardButton(
-                "⬅️ Anterior",
-                callback_data=f"PAGE:{page - 1}",
-            )
-        )
-
-    if end < len(pairs):
-        navigation.append(
-            InlineKeyboardButton(
-                "Siguiente ➡️",
-                callback_data=f"PAGE:{page + 1}",
-            )
-        )
-
-    if navigation:
-        keyboard.append(navigation)
-
-    return InlineKeyboardMarkup(keyboard)
+    return InlineKeyboardMarkup(buttons)
 
 
 def timeframe_keyboard():
@@ -1344,72 +1028,177 @@ def timeframe_keyboard():
             InlineKeyboardButton("M5", callback_data="TF:M5"),
             InlineKeyboardButton("M10", callback_data="TF:M10"),
         ],
+        [
+            InlineKeyboardButton(
+                "Cancelar",
+                callback_data="CANCEL",
+            )
+        ],
     ])
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ============================================================
+# COMANDO START
+# ============================================================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🤖 BOT PERSONAL DE ANALISIS FOREX\n\n"
-        "Comandos disponibles:\n"
-        "/analizar - Seleccionar par y temporalidad\n"
-        "/cancelar - Cancelar la seleccion actual\n\n"
-        "El bot analiza datos de Forex de Twelve Data."
-    )
-
-
-async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not TWELVE_DATA_KEY or not TELEGRAM_TOKEN:
-        await update.message.reply_text(
-            "Faltan las variables de entorno del bot."
-        )
-        return
-
-    await update.message.reply_text(
-        "🔎 Consultando los pares Forex disponibles..."
-    )
-
-    try:
-        async with aiohttp.ClientSession(
-            timeout=TIMEOUT
-        ) as session:
-
-            pairs = await get_forex_pairs(session)
-
-        if not pairs:
-            await update.message.reply_text(
-                "No se encontraron pares disponibles en Twelve Data."
-            )
-            return
-
-        user_id = update.effective_user.id
-        USER_PAIRS[user_id] = pairs
-
-        await update.message.reply_text(
-            f"Selecciona el par que deseas analizar.\n"
-            f"Pares encontrados: {len(pairs)}",
-            reply_markup=pair_keyboard(pairs, 0),
-        )
-
-    except Exception as error:
-        logger.exception("Error al consultar pares")
-
-        await update.message.reply_text(
-            f"⚠️ No se pudo consultar la lista de pares:\n{error}"
-        )
-
-
-async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-
-    USER_SELECTION.pop(user_id, None)
-
-    await update.message.reply_text(
-        "Seleccion cancelada. Puedes comenzar otra vez con /analizar."
+        "🤖 BOT DE ANÁLISIS FOREX\n\n"
+        "Usa /analizar para comenzar.\n\n"
+        "Selecciona tu par Forex y después la temporalidad.\n\n"
+        "/analizar - Comenzar análisis\n"
+        "/cancelar - Cancelar proceso"
     )
 
 
 # ============================================================
-# 14. RESPUESTA A LOS BOTONES
+# COMANDO ANALIZAR
+# ============================================================
+
+async def analizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    try:
+        await update.message.reply_text(
+            "🔎 Consultando pares Forex disponibles..."
+        )
+
+        pairs = await get_forex_pairs()
+
+        USER_STATE[user_id] = {"step": "pair"}
+
+        await update.message.reply_text(
+            "Selecciona el par que quieres analizar:",
+            reply_markup=pairs_keyboard(pairs),
+        )
+
+    except Exception as error:
+        logger.exception("Error cargando pares")
+
+        await update.message.reply_text(
+            "⚠️ No pude cargar los pares Forex.\n\n"
+            f"Detalle: {str(error)[:350]}"
+        )
+
+
+# ============================================================
+# CANCELAR
+# ============================================================
+
+async def cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    USER_STATE.pop(user_id, None)
+
+    await update.message.reply_text(
+        "Proceso cancelado. Usa /analizar para comenzar."
+    )
+
+
+# ============================================================
+# CONSTRUIR INFORME
+# ============================================================
+
+def build_signal_message(symbol, timeframe, result):
+    direction_emoji = (
+        "🟢" if result["direction"] == "CALL" else "🔴"
+    )
+
+    family_names = {
+        "trend": "Tendencia",
+        "momentum": "Momentum",
+        "price_action": "Price action",
+        "structure": "Estructura",
+        "reversion": "Reversión",
+        "breakout": "Rupturas",
+        "mtf": "Multitemporal",
+        "regime": "Régimen",
+    }
+
+    family_lines = []
+
+    for name, score in result["families"].items():
+        if score > 0.10:
+            state = "Alcista"
+        elif score < -0.10:
+            state = "Bajista"
+        else:
+            state = "Neutral"
+
+        family_lines.append(
+            f"• {family_names[name]}: {state}"
+        )
+
+    pattern_names = {
+        "bullish_engulfing": "Envolvente alcista",
+        "bearish_engulfing": "Envolvente bajista",
+        "bullish_pin": "Pin bar alcista",
+        "bearish_pin": "Pin bar bajista",
+        "doji": "Doji",
+        "inside_bar": "Inside bar",
+        "outside_bar": "Outside bar",
+        "bullish_marubozu": "Marubozu alcista",
+        "bearish_marubozu": "Marubozu bajista",
+    }
+
+    detected = [
+        pattern_names[name]
+        for name, value in result["patterns"].items()
+        if value
+    ]
+
+    pattern_text = (
+        ", ".join(detected)
+        if detected
+        else "Sin patrón destacado"
+    )
+
+    structure = result["structure"]
+
+    entry = next_candle_time(timeframe)
+    expiry = timeframe_minutes(timeframe)
+
+    return (
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📊 ANÁLISIS FOREX COMPLETADO\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"💱 Par: {symbol}\n"
+        f"⏱ Temporalidad: {timeframe}\n"
+        f"{direction_emoji} DIRECCIÓN: {result['direction']}\n\n"
+        "🕒 PLAN DE ENTRADA\n"
+        f"Próxima vela: {format_time(entry)}\n"
+        f"Expiración técnica: {expiry} minuto(s)\n\n"
+        "🧭 CONTEXTO DEL MERCADO\n"
+        f"Régimen: {result['regime']}\n"
+        f"Precio de referencia: {result['price']:.6f}\n"
+        f"RSI 14: {result['rsi']:.2f}\n"
+        f"ADX: {result['adx']:.2f}\n"
+        f"ATR: {result['atr']:.6f}\n\n"
+        "🧠 CONFLUENCIAS\n"
+        + "\n".join(family_lines)
+        + "\n\n"
+        "🕯 PRICE ACTION\n"
+        f"{pattern_text}\n\n"
+        "🏗 ESTRUCTURA Y LIQUIDEZ INFERIDA\n"
+        f"• BOS alcista: {'Sí' if structure['bos_bullish'] else 'No'}\n"
+        f"• BOS bajista: {'Sí' if structure['bos_bearish'] else 'No'}\n"
+        f"• Barrido de mínimos: {'Sí' if structure['sweep_low'] else 'No'}\n"
+        f"• Barrido de máximos: {'Sí' if structure['sweep_high'] else 'No'}\n"
+        f"• FVG alcista: {'Sí' if structure['bullish_fvg'] else 'No'}\n"
+        f"• FVG bajista: {'Sí' if structure['bearish_fvg'] else 'No'}\n\n"
+        "🔬 MOTOR ADAPTATIVO\n"
+        f"Combinación: {result['strategy']}\n"
+        f"Calidad técnica: {result['quality']}\n"
+        f"Contradicción opuesta: {result['opposition'] * 100:.1f}%\n\n"
+        "⚠️ IMPORTANTE\n"
+        "La calidad técnica no es una probabilidad de ganar.\n"
+        "Twelve Data puede mostrar precios diferentes a Quotex.\n"
+        "Comprueba el precio y la vela en Quotex antes de operar.\n"
+        "No hay garantía de resultados."
+    )
+
+
+# ============================================================
+# MANEJADOR DE BOTONES
 # ============================================================
 
 async def button_handler(
@@ -1417,93 +1206,88 @@ async def button_handler(
     context: ContextTypes.DEFAULT_TYPE,
 ):
     query = update.callback_query
+    user_id = query.from_user.id
+
     await query.answer()
 
-    user_id = query.from_user.id
-    data = query.data
+    if query.data == "CANCEL":
+        USER_STATE.pop(user_id, None)
 
-    if data.startswith("PAGE:"):
-        page = int(data.split(":")[1])
-        pairs = USER_PAIRS.get(user_id, [])
-
-        if not pairs:
-            await query.edit_message_text(
-                "La lista ya no esta disponible. Usa /analizar."
-            )
-            return
-
-        await query.edit_message_reply_markup(
-            reply_markup=pair_keyboard(pairs, page)
+        await query.edit_message_text(
+            "Proceso cancelado. Usa /analizar para comenzar."
         )
         return
 
-    if data.startswith("PAIR:"):
-        pairs = USER_PAIRS.get(user_id, [])
-        index = int(data.split(":")[1])
+    if query.data.startswith("PAIR:"):
+        symbol = query.data.split(":", 1)[1]
 
-        if index >= len(pairs):
-            await query.edit_message_text(
-                "Seleccion no valida. Usa /analizar."
-            )
-            return
-
-        symbol = pairs[index]
-
-        USER_SELECTION[user_id] = {
+        USER_STATE[user_id] = {
+            "step": "timeframe",
             "symbol": symbol,
         }
 
         await query.edit_message_text(
             f"Par seleccionado: {symbol}\n\n"
-            f"Ahora selecciona la temporalidad:",
+            "Selecciona la temporalidad:",
             reply_markup=timeframe_keyboard(),
         )
         return
 
-    if data.startswith("TF:"):
-        selection = USER_SELECTION.get(user_id)
+    if query.data.startswith("TF:"):
+        timeframe = query.data.split(":", 1)[1]
 
-        if not selection:
+        state = USER_STATE.get(user_id)
+
+        if not state or "symbol" not in state:
             await query.edit_message_text(
-                "Primero selecciona un par con /analizar."
+                "La selección expiró. Usa /analizar nuevamente."
             )
             return
 
-        timeframe = data.split(":")[1]
+        symbol = state["symbol"]
 
-        if timeframe not in ["M1", "M5", "M10"]:
+        if timeframe == "M10":
+            USER_STATE.pop(user_id, None)
+
             await query.edit_message_text(
-                "Temporalidad no valida."
+                "⚠️ M10 queda conservado en el menú, pero no "
+                "está habilitado en esta versión.\n\n"
+                "Twelve Data no ofrece velas M10 nativas y "
+                "no se utilizará una agregación con historial "
+                "insuficiente.\n\n"
+                "Usa M1 o M5 con /analizar."
             )
             return
 
-        symbol = selection["symbol"]
+        if timeframe not in ("M1", "M5"):
+            await query.edit_message_text(
+                "Temporalidad no válida. Usa /analizar."
+            )
+            return
 
-        await query.edit_message_text(
-            f"🔬 Analizando {symbol} en {timeframe}.\n"
-            f"Consultando velas, indicadores y temporalidades...\n"
-            f"Por favor espera."
-        )
-
-        lock = get_lock(user_id)
+        lock = get_user_lock(user_id)
 
         if lock.locked():
-            await query.message.reply_text(
-                "Ya hay un analisis en curso para este usuario."
+            await query.edit_message_text(
+                "Ya tienes un análisis en curso."
             )
             return
 
         async with lock:
-            try:
-                async with aiohttp.ClientSession(
-                    timeout=TIMEOUT
-                ) as session:
+            USER_STATE.pop(user_id, None)
 
-                    frames = await get_analysis_frames(
-                        session,
-                        symbol,
-                        timeframe,
-                    )
+            await query.edit_message_text(
+                f"⏳ Analizando {symbol} en {timeframe}...\n\n"
+                "Consultando velas, tendencia, momentum, "
+                "price action, estructura, volatilidad y "
+                "confluencias multitemporales."
+            )
+
+            try:
+                frames = await get_analysis_frames(
+                    symbol,
+                    timeframe,
+                )
 
                 result = analyze_market(
                     frames,
@@ -1519,60 +1303,65 @@ async def button_handler(
                 await query.message.reply_text(message)
 
             except Exception as error:
-                logger.exception("Fallo durante el analisis")
-
-                await query.message.reply_text(
-                    "⚠️ NO SE PUDO COMPLETAR EL ANALISIS\n\n"
-                    f"Motivo: {error}\n\n"
-                    "No se ha inventado una señal porque los datos "
-                    "no pudieron validarse. Puedes intentarlo otra vez."
+                logger.exception(
+                    "Error analizando %s en %s",
+                    symbol,
+                    timeframe,
                 )
 
-            finally:
-                USER_SELECTION.pop(user_id, None)
+                await query.message.reply_text(
+                    "⚠️ NO SE PUDO COMPLETAR EL ANÁLISIS\n\n"
+                    "No se generará una señal con datos inválidos.\n\n"
+                    f"Detalle: {str(error)[:400]}\n\n"
+                    "Puedes intentarlo nuevamente con /analizar."
+                )
 
 
 # ============================================================
-# 15. INICIO DEL BOT
+# ERRORES GENERALES
+# ============================================================
+
+async def error_handler(update, context):
+    logger.error(
+        "Error no controlado: %s",
+        context.error,
+        exc_info=context.error,
+    )
+
+
+# ============================================================
+# INICIO
 # ============================================================
 
 def main():
-    if not TELEGRAM_TOKEN:
-        raise RuntimeError(
-            "No existe la variable TELEGRAM_BOT_TOKEN."
-        )
-
-    if not TWELVE_DATA_KEY:
-        raise RuntimeError(
-            "No existe la variable TWELVE_DATA_API_KEY."
-        )
-
     application = (
         Application.builder()
-        .token(TELEGRAM_TOKEN)
+        .token(TELEGRAM_BOT_TOKEN)
         .build()
     )
 
     application.add_handler(
-        CommandHandler("start", start_command)
+        CommandHandler("start", start)
     )
 
     application.add_handler(
-        CommandHandler("analizar", analyze_command)
+        CommandHandler("analizar", analizar)
     )
 
     application.add_handler(
-        CommandHandler("cancelar", cancel_command)
+        CommandHandler("cancelar", cancelar)
     )
 
     application.add_handler(
         CallbackQueryHandler(button_handler)
     )
 
-    logger.info("Bot Forex iniciado.")
+    application.add_error_handler(error_handler)
+
+    logger.info("Bot Forex iniciado correctamente.")
 
     application.run_polling(
-        allowed_updates=Update.ALL_TYPES
+        drop_pending_updates=True,
     )
 
 
