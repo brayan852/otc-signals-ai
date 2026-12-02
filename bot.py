@@ -187,7 +187,7 @@ def indicators(df):
     e12, e26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
     d["macd"] = e12-e26
     d["macd_signal"] = d.macd.ewm(span=9, adjust=False).mean()
-    d["hist"] = d.macd-d.macd_signal
+    d["macd_hist"] = d.macd-d.macd_signal
     d["atr"] = atr(d)
     d["pdi"], d["mdi"], d["adx"] = adx_calc(d)
     mid, sd = c.rolling(20).mean(), c.rolling(20).std(ddof=0)
@@ -283,7 +283,7 @@ def build_strategy_blocks(d, cndl, st):
     put("SMA 20/50", r.sma20-r.sma50)
     put("SMA 50/200", r.sma50-r.sma200)
     put("MACD cruce", r.macd-r.macd_signal)
-    put("MACD histograma", r.hist)
+    put("MACD histograma", r.macd_hist)
     put("ADX + DI", (r.pdi-r.mdi) if r.adx>=15 else 0)
     put("Ichimoku nube", (r.close-r.span_a) if r.close>r.span_b else (r.close-r.span_b))
     put("Heikin Ashi", r.ha_close-r.ha_open)
@@ -352,7 +352,7 @@ def mtf_score(frames):
             continue
         d = indicators(frames[tf])
         r = d.iloc[-1]
-        vals = [np.sign(r.ema20-r.ema50), np.sign(r.hist), np.sign(r.pdi-r.mdi)]
+        vals = [np.sign(r.ema20-r.ema50), np.sign(r.macd_hist), np.sign(r.pdi-r.mdi)]
         values.append(float(np.mean(vals)))
     return float(np.mean(values)) if values else 0.0
 
@@ -368,7 +368,7 @@ def market_regime(r):
 def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None):
     d = indicators(frames[tf])
     r = d.iloc[-1]
-    must = [r.close,r.ema20,r.ema50,r.rsi14,r.atr,r.hist,r.adx,r.stochk,r.bbup,r.donhi]
+    must = [r.close,r.ema20,r.ema50,r.rsi14,r.atr,r.macd_hist,r.adx,r.stochk,r.bbup,r.donhi]
     if any(pd.isna(x) for x in must):
         raise RuntimeError("Indicadores incompletos; no se fabricarÃ¡ una seÃ±al.")
     cndl, st = candle_data(d), structure_data(d)
