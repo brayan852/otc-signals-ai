@@ -3,6 +3,8 @@ import logging
 import math
 import os
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -1330,10 +1332,60 @@ async def error_handler(update, context):
 
 
 # ============================================================
+# SERVIDOR HTTP PARA RENDER WEB SERVICE
+# ============================================================
+
+class HealthHandler(BaseHTTPRequestHandler):
+
+    def do_GET(self):
+        if self.path not in ("/", "/health", "/healthz"):
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        body = b'{"status":"ok","service":"forex-telegram-bot"}'
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+
+    server = ThreadingHTTPServer(
+        ("0.0.0.0", port),
+        HealthHandler,
+    )
+
+    thread = threading.Thread(
+        target=server.serve_forever,
+        daemon=True,
+    )
+
+    thread.start()
+
+    logger.info(
+        "Servidor HTTP activo en 0.0.0.0:%s",
+        port,
+    )
+
+    return server
+
+
+# ============================================================
 # INICIO
 # ============================================================
 
 def main():
+    # Abrir primero el puerto que Render necesita.
+    http_server = start_health_server()
+
     application = (
         Application.builder()
         .token(TELEGRAM_BOT_TOKEN)
@@ -1360,9 +1412,13 @@ def main():
 
     logger.info("Bot Forex iniciado correctamente.")
 
-    application.run_polling(
-        drop_pending_updates=True,
-    )
+    try:
+        application.run_polling(
+            drop_pending_updates=True,
+        )
+    finally:
+        http_server.shutdown()
+        http_server.server_close()
 
 
 if __name__ == "__main__":
