@@ -83,7 +83,7 @@ async def api_get(endpoint, params=None):
             try:
                 data = await response.json(content_type=None)
             except Exception as exc:
-                raise RuntimeError("Twelve Data devolviÃ³ una respuesta no vÃ¡lida.") from exc
+                raise RuntimeError("Twelve Data devolvi\u00f3 una respuesta no v\u00e1lida.") from exc
             if response.status != 200:
                 raise RuntimeError(f"Error HTTP Twelve Data: {response.status}")
             if isinstance(data, dict) and (data.get("status") == "error" or data.get("code")):
@@ -102,7 +102,7 @@ async def get_forex_pairs(force=False):
     }
     pairs = [pair for pair in PAIRS if pair.upper().replace(" ", "") in available]
     if not pairs:
-        raise RuntimeError("Twelve Data no confirmÃ³ ninguno de los pares configurados.")
+        raise RuntimeError("Twelve Data no confirm\u00f3 ninguno de los pares configurados.")
     PAIR_CACHE, PAIR_CACHE_TIME = pairs, now
     return pairs.copy()
 
@@ -117,7 +117,7 @@ async def get_candles(symbol, interval, outputsize=MAX_CANDLES):
     df = pd.DataFrame(values)
     required = ["datetime", "open", "high", "low", "close"]
     if any(col not in df.columns for col in required):
-        raise RuntimeError("La respuesta de velas estÃ¡ incompleta.")
+        raise RuntimeError("La respuesta de velas est\u00e1 incompleta.")
     for col in ["open", "high", "low", "close"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     if "volume" in df.columns:
@@ -130,11 +130,11 @@ async def get_candles(symbol, interval, outputsize=MAX_CANDLES):
     if len(df) < MIN_CANDLES:
         raise RuntimeError(f"Datos insuficientes: {len(df)} velas; se necesitan {MIN_CANDLES}.")
     if (df[["open", "high", "low", "close"]] <= 0).any().any():
-        raise RuntimeError("Se recibieron precios no vÃ¡lidos.")
+        raise RuntimeError("Se recibieron precios no v\u00e1lidos.")
     if (df.high < df[["open", "close", "low"]].max(axis=1)).any():
-        raise RuntimeError("Hay velas OHLC inconsistentes (mÃ¡ximo).")
+        raise RuntimeError("Hay velas OHLC inconsistentes (m\u00e1ximo).")
     if (df.low > df[["open", "close", "high"]].min(axis=1)).any():
-        raise RuntimeError("Hay velas OHLC inconsistentes (mÃ­nimo).")
+        raise RuntimeError("Hay velas OHLC inconsistentes (m\u00ednimo).")
     return df.tail(outputsize).copy()
 
 async def get_analysis_frames(symbol):
@@ -167,7 +167,7 @@ async def get_live_twelve_price(symbol):
     data = await api_get("price", {"symbol": symbol})
     price = safe_float(data.get("price")) if isinstance(data, dict) else 0
     if price <= 0:
-        raise RuntimeError("Twelve Data no devolviÃ³ un precio vÃ¡lido.")
+        raise RuntimeError("Twelve Data no devolvi\u00f3 un precio v\u00e1lido.")
     return price
 
 
@@ -237,7 +237,7 @@ def indicators(df, config=None):
     d["obv"] = (np.sign(c.diff()).fillna(0)*d.volume.fillna(0)).cumsum() if "volume" in d else np.nan
     d["vwap_proxy"] = ((tp*d.volume).rolling(20).sum()/d.volume.rolling(20).sum().replace(0, np.nan)
                        if "volume" in d else np.nan)
-    # Indicadores adaptativos: parÃ¡metros elegidos por temporalidad y rÃ©gimen actual.
+    # Indicadores adaptativos: par\u00e1metros elegidos por temporalidad y r\u00e9gimen actual.
     if config:
         ef, es = config["ema_fast"], config["ema_slow"]
         rp, ap = config["rsi_period"], config["atr_period"]
@@ -295,7 +295,7 @@ def select_indicator_configuration(raw_df, symbol, tf):
     elif atr_ratio <= .80:
         profile["bb_deviations"] = 1.8
     if symbol.endswith("/JPY"):
-        # JPY cotiza con otra escala; se conserva la estructura de perÃ­odos y se evita
+        # JPY cotiza con otra escala; se conserva la estructura de per\u00edodos y se evita
         # cualquier ajuste de precio fijo dependiente de pips.
         profile["donchian_period"] = max(profile["donchian_period"], 14)
     profile["rsi_oversold"] = 25 if regime.startswith("TENDENCIA") else 30
@@ -303,7 +303,7 @@ def select_indicator_configuration(raw_df, symbol, tf):
     profile["regime"] = regime
     profile["atr_ratio"] = float(atr_ratio)
     profile["volatility_state"] = "ALTA" if atr_ratio >= 1.25 else "BAJA" if atr_ratio <= .80 else "NORMAL"
-    profile["selection_reason"] = f"Perfil {tf}; rÃ©gimen {regime}; volatilidad relativa {atr_ratio:.2f}x; par {symbol}."
+    profile["selection_reason"] = f"Perfil {tf}; r\u00e9gimen {regime}; volatilidad relativa {atr_ratio:.2f}x; par {symbol}."
     return profile
 
 
@@ -365,10 +365,10 @@ def advanced_market_context(df):
     if hi <= lo:
         poc = float(r.close)
         value_low = value_high = poc
-        profile_label = "distribuciÃ³n de velas (TPO/proxy; no volumen real)"
+        profile_label = "distribuci\u00f3n de velas (TPO/proxy; no volumen real)"
     else:
         weights = None
-        profile_label = "distribuciÃ³n de velas (TPO/proxy; no volumen real)"
+        profile_label = "distribuci\u00f3n de velas (TPO/proxy; no volumen real)"
         if "volume" in d.columns and d.volume.notna().sum() > 20 and (d.volume.fillna(0) > 0).sum() > 20:
             weights = d.volume.fillna(0).to_numpy(dtype=float)
             profile_label = "perfil ponderado por volumen informado por el proveedor"
@@ -416,7 +416,7 @@ def advanced_market_context(df):
     if 0 <= hour < 8: sessions.append("Asia")
     if 7 <= hour < 16: sessions.append("Londres")
     if 12 <= hour < 21: sessions.append("Nueva York")
-    session_name = " + ".join(sessions) if sessions else "TransiciÃ³n / baja actividad"
+    session_name = " + ".join(sessions) if sessions else "Transici\u00f3n / baja actividad"
     session_score = float(np.sign((d.close.tail(8)-d.open.tail(8)).mean()))
     # Breakout retest proxy: recent close has crossed a prior range and retested its edge.
     prior_hi = float(d.high.iloc[-21:-2].max())
@@ -434,9 +434,9 @@ def advanced_market_context(df):
 
 
 def short_term_activity_context(df):
-    """Actividad M1/M5, aceleraciÃ³n y detecciÃ³n de falsas rupturas en velas cerradas."""
+    """Actividad M1/M5, aceleraci\u00f3n y detecci\u00f3n de falsas rupturas en velas cerradas."""
     if len(df) < 30:
-        raise RuntimeError("Se necesitan al menos 30 velas para analizar actividad rÃ¡pida.")
+        raise RuntimeError("Se necesitan al menos 30 velas para analizar actividad r\u00e1pida.")
     x=df.copy(); r,p=x.iloc[-1],x.iloc[-2]
     atrv=max(safe_float(r.atr),1e-12); rng=max(float(r.high-r.low),1e-12)
     body=float(r.close-r.open); body_ratio=abs(body)/rng
@@ -496,17 +496,17 @@ def quote_anchor_score(df, quote_price, advanced):
 async def analyze_chart_screenshot(image_bytes, mime_type, symbol, tf):
     """Gemini solo aporta lectura visual secundaria y validada."""
     if not GEMINI_API_KEY:
-        raise RuntimeError("Falta GEMINI_API_KEY; continuarÃ© con el anÃ¡lisis numÃ©rico.")
+        raise RuntimeError("Falta GEMINI_API_KEY; continuar\u00e9 con el an\u00e1lisis num\u00e9rico.")
     if mime_type not in ("image/jpeg", "image/png", "image/webp"):
         raise RuntimeError("Formato de imagen no compatible. Usa JPG, PNG o WEBP.")
     prompt = (
-        "Analiza esta captura de un grÃ¡fico Forex como evidencia visual secundaria. "
-        f"El usuario eligiÃ³ {symbol} y {tf}. Lee solo texto/precios realmente visibles. "
+        "Analiza esta captura de un gr\u00e1fico Forex como evidencia visual secundaria. "
+        f"El usuario eligi\u00f3 {symbol} y {tf}. Lee solo texto/precios realmente visibles. "
         "No supongas el par ni la temporalidad si no se distinguen. "
         "Devuelve SOLO JSON: symbol_seen, timeframe_seen, visible_price, trend_bias, "
         "candle_bias, patterns, support, resistance, chart_quality, notes. "
         "symbol_seen/timeframe_seen deben ser null si no son legibles; visible_price "
-        "numÃ©rico o null; trend_bias/candle_bias entre -1 y 1; chart_quality 0 a 1. "
+        "num\u00e9rico o null; trend_bias/candle_bias entre -1 y 1; chart_quality 0 a 1. "
         "Si hay duda, usa calidad 0 y sesgos 0. No afirmes certeza."
     )
     payload = {
@@ -530,7 +530,7 @@ async def analyze_chart_screenshot(image_bytes, mime_type, symbol, tf):
             raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         parsed = json.loads(raw)
     except Exception as exc:
-        raise RuntimeError("Gemini no devolviÃ³ una lectura estructurada vÃ¡lida.") from exc
+        raise RuntimeError("Gemini no devolvi\u00f3 una lectura estructurada v\u00e1lida.") from exc
     if not isinstance(parsed, dict):
         raise RuntimeError("La lectura visual no tiene el formato esperado.")
     for key in ("trend_bias", "candle_bias"):
@@ -545,14 +545,14 @@ async def analyze_chart_screenshot(image_bytes, mime_type, symbol, tf):
 
 # ============================== STRATEGY BLOCKS ==============================
 # Cada bloque devuelve -1 (bajista), 0 (neutral) o +1 (alcista).
-# Se agrupan por familias para no contar varias veces la misma informaciÃ³n correlacionada.
+# Se agrupan por familias para no contar varias veces la misma informaci\u00f3n correlacionada.
 def build_strategy_blocks(d, cndl, st, advanced=None, config=None):
     r, p = d.iloc[-1], d.iloc[-2]
     advanced = advanced or advanced_market_context(d)
     fast = short_term_activity_context(d)
     s = {}
     atr_ref = max(safe_float(r.atr), 1e-12)
-    # Umbrales anti-ruido: una diferencia mÃ­nima no debe convertirse en un voto completo.
+    # Umbrales anti-ruido: una diferencia m\u00ednima no debe convertirse en un voto completo.
     price_deadzone = atr_ref * 0.015
     deadzones = {
         "EMA 9/20": price_deadzone, "EMA 20/50": price_deadzone,
@@ -560,12 +560,12 @@ def build_strategy_blocks(d, cndl, st, advanced=None, config=None):
         "SMA 50/200": price_deadzone, "MACD cruce": price_deadzone * 0.20,
         "MACD histograma": price_deadzone * 0.20, "Ichimoku nube": price_deadzone,
         "Heikin Ashi": price_deadzone, "Momentum 10": price_deadzone,
-        "RegresiÃ³n pendiente": price_deadzone / 20, "Perfil POC": atr_ref * 0.04,
+        "Regresi\u00f3n pendiente": price_deadzone / 20, "Perfil POC": atr_ref * 0.04,
         "VWAP proveedor": atr_ref * 0.025, "Cruce EMA pullback": 0.0,
         "RSI 7": 2.0, "RSI 9": 2.0, "RSI 14": 2.0, "RSI 21": 2.0,
-        "EstocÃ¡stico": 3.0, "CCI": 20.0, "Williams %R": 4.0,
+        "Estoc\u00e1stico": 3.0, "CCI": 20.0, "Williams %R": 4.0,
         "ROC 5/10": 0.025, "Z-score": 0.20,
-        "PresiÃ³n de vela proxy": 0.08, "Impulso de sesiÃ³n": 0.08,
+        "Presi\u00f3n de vela proxy": 0.08, "Impulso de sesi\u00f3n": 0.08,
         "Velocidad 1-3-5 velas": 0.08,
     }
     def put(name, value):
@@ -588,7 +588,7 @@ def build_strategy_blocks(d, cndl, st, advanced=None, config=None):
     put("RSI 9", r.rsi9-50)
     put("RSI 14", r.rsi14-50)
     put("RSI 21", r.rsi21-50)
-    put("EstocÃ¡stico", r.stochk-r.stochd)
+    put("Estoc\u00e1stico", r.stochk-r.stochd)
     put("CCI", r.cci)
     put("Williams %R", r.wr+50)
     put("ROC 5/10", r.roc5+r.roc10)
@@ -598,17 +598,17 @@ def build_strategy_blocks(d, cndl, st, advanced=None, config=None):
     put("Bollinger breakout", 1 if r.close>r.bbup else -1 if r.close<r.bblo else 0)
     put("Keltner breakout", 1 if r.close>r.keltup else -1 if r.close<r.keltlo else 0)
     put("BB squeeze", 1 if r.bbwidth < d.bbwidth.tail(50).quantile(.2) and r.close>p.high else -1 if r.bbwidth < d.bbwidth.tail(50).quantile(.2) and r.close<p.low else 0)
-    put("ATR expansiÃ³n", np.sign(r.close-r.open) if r.atr>d.atr.tail(30).median() else 0)
-    put("RegresiÃ³n pendiente", r.slope)
+    put("ATR expansi\u00f3n", np.sign(r.close-r.open) if r.atr>d.atr.tail(30).median() else 0)
+    put("Regresi\u00f3n pendiente", r.slope)
     put("Eficiencia direccional", (r.close-d.close.iloc[-11]) if r.eff>.25 else 0)
-    # ReversiÃ³n (27-32)
+    # Reversi\u00f3n (27-32)
     put("Bollinger reentrada", 1 if p.close<p.bblo and r.close>r.bblo else -1 if p.close>p.bbup and r.close<r.bbup else 0)
     put("RSI extremo", 1 if r.rsi14<30 else -1 if r.rsi14>70 else 0)
     put("Z-score", -r.zscore)
     put("Stoch extremo", 1 if r.stochk<20 and r.stochk>r.stochd else -1 if r.stochk>80 and r.stochk<r.stochd else 0)
     put("CCI extremo", 1 if r.cci<-100 else -1 if r.cci>100 else 0)
     put("Williams extremo", 1 if r.wr<-80 else -1 if r.wr>-20 else 0)
-    # Velas / acciÃ³n del precio (33-39)
+    # Velas / acci\u00f3n del precio (33-39)
     put("Envolvente", 1 if cndl["bull_engulf"] else -1 if cndl["bear_engulf"] else 0)
     put("Pin bar", 1 if cndl["bull_pin"] else -1 if cndl["bear_pin"] else 0)
     put("Marubozu", 1 if cndl["bull_marubozu"] else -1 if cndl["bear_marubozu"] else 0)
@@ -623,18 +623,18 @@ def build_strategy_blocks(d, cndl, st, advanced=None, config=None):
     put("VWAP proveedor", r.close-r.vwap_proxy if pd.notna(r.vwap_proxy) else 0)
     put("Cruce EMA pullback", 1 if r.ema9>r.ema20 and r.low<=r.ema20 and r.close>r.ema9 else -1 if r.ema9<r.ema20 and r.high>=r.ema20 and r.close<r.ema9 else 0)
     put("Divergencia RSI simple", 1 if d.close.iloc[-1]<d.close.iloc[-6] and r.rsi14>d.rsi14.iloc[-6]+3 else -1 if d.close.iloc[-1]>d.close.iloc[-6] and r.rsi14<d.rsi14.iloc[-6]-3 else 0)
-    # Bloques ampliados: aproximaciones explÃ­citas, sin fingir datos que Forex spot no entrega.
+    # Bloques ampliados: aproximaciones expl\u00edcitas, sin fingir datos que Forex spot no entrega.
     put("Perfil POC", r.close-advanced["poc"])
     put("Zona de valor", 1 if r.close>advanced["value_high"] else -1 if r.close<advanced["value_low"] else 0)
-    put("PresiÃ³n de vela proxy", advanced["pressure_proxy"])
+    put("Presi\u00f3n de vela proxy", advanced["pressure_proxy"])
     put("Estructura HH-HL/LH-LL", advanced["swing_score"])
     put("Retroceso Fibonacci", advanced["fib_score"])
     put("Ruptura y retesteo", advanced["breakout_retest"])
-    put("ExpansiÃ³n de volatilidad", advanced["volatility_score"])
-    put("Impulso de sesiÃ³n", advanced["session_score"])
+    put("Expansi\u00f3n de volatilidad", advanced["volatility_score"])
+    put("Impulso de sesi\u00f3n", advanced["session_score"])
     put("Velocidad 1-3-5 velas", fast["velocity"])
     put("Racha impulsiva corta", 1 if fast["burst_up"] else -1 if fast["burst_down"] else 0)
-    put("ExpansiÃ³n intrabar", np.sign(r.close-r.open) if fast["range_expansion"]>=1.45 and fast["body_ratio"]>=.48 else 0)
+    put("Expansi\u00f3n intrabar", np.sign(r.close-r.open) if fast["range_expansion"]>=1.45 and fast["body_ratio"]>=.48 else 0)
     put("Falsa ruptura alcista", -1 if fast["false_break_up"] or fast["recent_false_up"] else 0)
     put("Falsa ruptura bajista", 1 if fast["false_break_down"] or fast["recent_false_down"] else 0)
     put("Ruptura sin seguimiento alcista", -1 if fast["failed_followthrough_up"] else 0)
@@ -644,7 +644,7 @@ def build_strategy_blocks(d, cndl, st, advanced=None, config=None):
     put("Ruptura confirmada alcista", 1 if fast["confirmed_break_up"] else 0)
     put("Ruptura confirmada bajista", -1 if fast["confirmed_break_down"] else 0)
     if config:
-        put("EMA adaptativa rÃ¡pida/lenta", r.adaptive_ema_fast-r.adaptive_ema_slow)
+        put("EMA adaptativa r\u00e1pida/lenta", r.adaptive_ema_fast-r.adaptive_ema_slow)
         put("RSI adaptativo", r.adaptive_rsi-50)
         put("RSI adaptativo extremo", 1 if r.adaptive_rsi<config["rsi_oversold"] else -1 if r.adaptive_rsi>config["rsi_overbought"] else 0)
         put("MACD adaptativo", r.adaptive_macd_hist)
@@ -654,23 +654,120 @@ def build_strategy_blocks(d, cndl, st, advanced=None, config=None):
         put("ATR adaptativo", np.sign(r.close-r.open) if r.adaptive_atr>d.adaptive_atr.tail(30).median() else 0)
     return s
 
+
+def build_extra_strategy_blocks(d, cndl, st, advanced=None, fast=None):
+    """
+    25 reglas adicionales agrupadas por familia.
+    Son reglas deterministas para evaluaci\u00f3n; no son 25 votos estad\u00edsticamente independientes.
+    """
+    r, p = d.iloc[-1], d.iloc[-2]
+    advanced = advanced or advanced_market_context(d)
+    fast = fast or short_term_activity_context(d)
+    out = {}
+
+    def v(name, value):
+        out[name] = float(np.sign(safe_float(value, 0.0)))
+
+    # 1-5: tendencia y continuaci\u00f3n
+    v("Estrategia EMA 9/21 pullback",
+      1 if r.ema9 > r.ema21 and r.low <= r.ema21 and r.close > r.ema9 else
+      -1 if r.ema9 < r.ema21 and r.high >= r.ema21 and r.close < r.ema9 else 0)
+    v("Estrategia triple EMA",
+      1 if r.ema9 > r.ema21 > r.ema50 else -1 if r.ema9 < r.ema21 < r.ema50 else 0)
+    v("Estrategia SuperTrend proxy",
+      1 if r.close > r.ema20 + 1.5*r.atr and r.ema20 > r.ema50 else
+      -1 if r.close < r.ema20 - 1.5*r.atr and r.ema20 < r.ema50 else 0)
+    v("Estrategia MACD con EMA",
+      1 if r.macd > r.macd_signal and r.ema9 > r.ema20 else
+      -1 if r.macd < r.macd_signal and r.ema9 < r.ema20 else 0)
+    v("Estrategia ADX continuacion",
+      (r.pdi-r.mdi) if r.adx >= 20 else 0)
+
+    # 6-10: ruptura y expansi\u00f3n
+    v("Estrategia RSI pullback tendencia",
+      1 if r.ema20 > r.ema50 and 45 <= r.rsi14 <= 62 and r.rsi14 > p.rsi14 else
+      -1 if r.ema20 < r.ema50 and 38 <= r.rsi14 <= 55 and r.rsi14 < p.rsi14 else 0)
+    v("Estrategia squeeze breakout",
+      1 if r.bbwidth <= d.bbwidth.tail(50).quantile(.25) and r.close > p.high else
+      -1 if r.bbwidth <= d.bbwidth.tail(50).quantile(.25) and r.close < p.low else 0)
+    v("Estrategia Donchian ruptura",
+      1 if r.close > r.donhi else -1 if r.close < r.donlo else 0)
+    v("Estrategia Keltner ruptura",
+      1 if r.close > r.keltup and r.macd_hist > 0 else
+      -1 if r.close < r.keltlo and r.macd_hist < 0 else 0)
+    v("Estrategia expansion ATR",
+      np.sign(r.close-r.open) if r.atr > d.atr.tail(30).median()*1.2 else 0)
+
+    # 11-15: reversi\u00f3n a la media, s\u00f3lo como hip\u00f3tesis de giro
+    v("Estrategia Bollinger RSI",
+      1 if r.close < r.bblo and r.rsi14 < 35 and r.close > r.open else
+      -1 if r.close > r.bbup and r.rsi14 > 65 and r.close < r.open else 0)
+    v("Estrategia Estocastico giro",
+      1 if r.stochk < 20 and r.stochk > r.stochd else
+      -1 if r.stochk > 80 and r.stochk < r.stochd else 0)
+    v("Estrategia CCI extremo",
+      1 if r.cci < -100 and r.close > r.open else
+      -1 if r.cci > 100 and r.close < r.open else 0)
+    v("Estrategia Williams giro",
+      1 if r.wr < -80 and r.close > r.open else
+      -1 if r.wr > -20 and r.close < r.open else 0)
+    v("Estrategia ZScore retorno",
+      -r.zscore if abs(safe_float(r.zscore)) >= 1.8 and abs(safe_float(r.zscore)) <= 3.5 else 0)
+
+    # 16-20: acci\u00f3n del precio
+    v("Estrategia engulfing en zona",
+      1 if cndl.get("bull_engulf") and (st.get("demand") or st.get("sweep_lo")) else
+      -1 if cndl.get("bear_engulf") and (st.get("supply") or st.get("sweep_hi")) else 0)
+    v("Estrategia pinbar en zona",
+      1 if cndl.get("bull_pin") and (st.get("demand") or st.get("sweep_lo")) else
+      -1 if cndl.get("bear_pin") and (st.get("supply") or st.get("sweep_hi")) else 0)
+    v("Estrategia inside bar ruptura",
+      1 if p.high < d.high.iloc[-3] and p.low > d.low.iloc[-3] and r.close > p.high else
+      -1 if p.high < d.high.iloc[-3] and p.low > d.low.iloc[-3] and r.close < p.low else 0)
+    v("Estrategia reversal tres velas",
+      1 if cndl.get("three_up") else -1 if cndl.get("three_down") else 0)
+    v("Estrategia barrido liquidez",
+      1 if st.get("sweep_lo") else -1 if st.get("sweep_hi") else 0)
+
+    # 21-25: estructura, contexto y momentum
+    v("Estrategia falsa ruptura",
+      -1 if fast.get("false_break_up") or fast.get("recent_false_up") else
+      1 if fast.get("false_break_down") or fast.get("recent_false_down") else 0)
+    v("Estrategia Ichimoku tendencia",
+      1 if r.close > r.span_a and r.close > r.span_b and r.tenkan > r.kijun else
+      -1 if r.close < r.span_a and r.close < r.span_b and r.tenkan < r.kijun else 0)
+    v("Estrategia Fibonacci retroceso",
+      advanced.get("fib_score", 0))
+    v("Estrategia VWAP recuperacion",
+      1 if pd.notna(r.vwap_proxy) and p.close < p.vwap_proxy and r.close > r.vwap_proxy else
+      -1 if pd.notna(r.vwap_proxy) and p.close > p.vwap_proxy and r.close < r.vwap_proxy else 0)
+    v("Estrategia ROC aceleracion",
+      1 if r.roc5 > 0 and r.roc5 > p.roc5 and r.close > r.open else
+      -1 if r.roc5 < 0 and r.roc5 < p.roc5 and r.close < r.open else 0)
+    return out
+
 FAMILY_MAP = {
     "tendencia": ["EMA 9/20","EMA 20/50","EMA 50/200","SMA 20/50","SMA 50/200","MACD cruce","MACD histograma","ADX + DI","Ichimoku nube","Heikin Ashi"],
-    "impulso": ["RSI 7","RSI 9","RSI 14","RSI 21","EstocÃ¡stico","CCI","Williams %R","ROC 5/10","Momentum 10"],
-    "ruptura": ["Donchian breakout","Bollinger breakout","Keltner breakout","BB squeeze","ATR expansiÃ³n","RegresiÃ³n pendiente","Eficiencia direccional"],
+    "impulso": ["RSI 7","RSI 9","RSI 14","RSI 21","Estoc\u00e1stico","CCI","Williams %R","ROC 5/10","Momentum 10"],
+    "ruptura": ["Donchian breakout","Bollinger breakout","Keltner breakout","BB squeeze","ATR expansi\u00f3n","Regresi\u00f3n pendiente","Eficiencia direccional"],
     "reversion": ["Bollinger reentrada","RSI extremo","Z-score","Stoch extremo","CCI extremo","Williams extremo"],
     "price_action": ["Envolvente","Pin bar","Marubozu","Tres velas"],
     "estructura": ["Rechazo de nivel","BOS estructura","FVG","Oferta/demanda","Premium/discount"],
     "flujo": ["Volumen/OBV","VWAP proveedor","Cruce EMA pullback","Divergencia RSI simple"],
     "perfil": ["Perfil POC","Zona de valor"],
-    "presion_velas": ["PresiÃ³n de vela proxy"],
+    "presion_velas": ["Presi\u00f3n de vela proxy"],
     "estructura_avanzada": ["Estructura HH-HL/LH-LL","Retroceso Fibonacci","Ruptura y retesteo"],
-    "volatilidad": ["ExpansiÃ³n de volatilidad"],
-    "sesion": ["Impulso de sesiÃ³n"],
-    "actividad_corto_plazo": ["Velocidad 1-3-5 velas", "Racha impulsiva corta", "ExpansiÃ³n intrabar"],
+    "volatilidad": ["Expansi\u00f3n de volatilidad"],
+    "sesion": ["Impulso de sesi\u00f3n"],
+    "actividad_corto_plazo": ["Velocidad 1-3-5 velas", "Racha impulsiva corta", "Expansi\u00f3n intrabar"],
     "trampas_falsas": ["Falsa ruptura alcista", "Falsa ruptura bajista", "Ruptura sin seguimiento alcista", "Ruptura sin seguimiento bajista", "Trampa de mecha superior", "Trampa de mecha inferior"],
     "confirmacion_ruptura": ["Ruptura confirmada alcista", "Ruptura confirmada bajista"],
-    "configuracion_adaptativa": ["EMA adaptativa rÃ¡pida/lenta", "RSI adaptativo", "RSI adaptativo extremo", "MACD adaptativo", "ADX/DI adaptativo", "Bandas adaptativas", "Canal adaptativo", "ATR adaptativo"],
+    "configuracion_adaptativa": ["EMA adaptativa r\u00e1pida/lenta", "RSI adaptativo", "RSI adaptativo extremo", "MACD adaptativo", "ADX/DI adaptativo", "Bandas adaptativas", "Canal adaptativo", "ATR adaptativo"],
+    "estrategias_tendencia": ["Estrategia EMA 9/21 pullback", "Estrategia triple EMA", "Estrategia SuperTrend proxy", "Estrategia MACD con EMA", "Estrategia ADX continuacion"],
+    "estrategias_ruptura": ["Estrategia RSI pullback tendencia", "Estrategia squeeze breakout", "Estrategia Donchian ruptura", "Estrategia Keltner ruptura", "Estrategia expansion ATR"],
+    "estrategias_reversion": ["Estrategia Bollinger RSI", "Estrategia Estocastico giro", "Estrategia CCI extremo", "Estrategia Williams giro", "Estrategia ZScore retorno"],
+    "estrategias_price_action": ["Estrategia engulfing en zona", "Estrategia pinbar en zona", "Estrategia inside bar ruptura", "Estrategia reversal tres velas", "Estrategia barrido liquidez"],
+    "estrategias_contexto": ["Estrategia falsa ruptura", "Estrategia Ichimoku tendencia", "Estrategia Fibonacci retroceso", "Estrategia VWAP recuperacion", "Estrategia ROC aceleracion"],
 }
 
 def family_scores(blocks):
@@ -701,10 +798,10 @@ def market_regime(r):
         return "RANGO"
     if r.adx < 18:
         return "LATERAL"
-    return "TRANSICIÃN"
+    return "TRANSICI\u00d3N"
 
 def compare_call_put(families, weights, anchor_score=0.0, anchor_weight=0.0, chart_bias=0.0, chart_weight=0.0):
-    """Calcula CALL y PUT de forma simÃ©trica; no invierte una seÃ±al por movimiento aislado."""
+    """Calcula CALL y PUT de forma sim\u00e9trica; no invierte una se\u00f1al por movimiento aislado."""
     family_total = sum(weights.get(k, 0.0) for k in families) or 1.0
     normalized = {k: weights.get(k, 0.0) / family_total for k in families}
     base = sum(families[k] * normalized[k] for k in families)
@@ -719,12 +816,12 @@ def compare_call_put(families, weights, anchor_score=0.0, anchor_weight=0.0, cha
 
 
 def validate_quotex_entry(df, quotex_price, live_price, symbol, tf):
-    """Valida discrepancia entre feeds y distancia del precio manual a la Ãºltima vela cerrada."""
+    """Valida discrepancia entre feeds y distancia del precio manual a la \u00faltima vela cerrada."""
     r = df.iloc[-1]
     result = {"valid": quotex_price is None, "fresh": True, "feed_match": None,
               "pips_to_live": None, "atr_distance": None, "warning": None}
     if quotex_price is None:
-        result["warning"] = "No se introdujo precio Quotex; no se validÃ³ la ubicaciÃ³n exacta de entrada."
+        result["warning"] = "No se introdujo precio Quotex; no se valid\u00f3 la ubicaci\u00f3n exacta de entrada."
         return result
     q = float(quotex_price)
     if live_price is not None:
@@ -732,19 +829,19 @@ def validate_quotex_entry(df, quotex_price, live_price, symbol, tf):
         result["pips_to_live"] = diff_pips
         result["feed_match"] = diff_pips <= MAX_QUOTEX_DIFF_PIPS
     else:
-        result["warning"] = "No se pudo comparar con el precio puntual de Twelve Data; solo se revisarÃ¡ distancia a la Ãºltima vela."
+        result["warning"] = "No se pudo comparar con el precio puntual de Twelve Data; solo se revisar\u00e1 distancia a la \u00faltima vela."
     atrv = max(safe_float(r.atr), pip_size(symbol))
     distance = abs(q - float(r.close)) / atrv
     result["atr_distance"] = distance
-    # La vela usada es la Ãºltima vela cerrada. Distancia > 0.65 ATR indica precio desplazado.
+    # La vela usada es la \u00faltima vela cerrada. Distancia > 0.65 ATR indica precio desplazado.
     result["fresh"] = distance <= 0.65
     result["valid"] = bool(result["fresh"] and (result["feed_match"] is not False))
     issues = []
     if result["feed_match"] is False:
         issues.append(f"Quotex y Twelve Data difieren {result['pips_to_live']:.1f} pips")
     if not result["fresh"]:
-        issues.append(f"el precio manual estÃ¡ a {distance:.2f} ATR de la Ãºltima vela cerrada")
-    result["warning"] = "; ".join(issues) if issues else "Precio manual dentro de los lÃ­mites de validaciÃ³n."
+        issues.append(f"el precio manual est\u00e1 a {distance:.2f} ATR de la \u00faltima vela cerrada")
+    result["warning"] = "; ".join(issues) if issues else "Precio manual dentro de los l\u00edmites de validaci\u00f3n."
     return result
 
 
@@ -754,11 +851,13 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
     r = d.iloc[-1]
     must = [r.close,r.ema20,r.ema50,r.rsi14,r.atr,r.macd_hist,r.adx,r.stochk,r.bbup,r.donhi]
     if any(pd.isna(x) for x in must):
-        raise RuntimeError("Indicadores incompletos; no se fabricarÃ¡ una seÃ±al.")
+        raise RuntimeError("Indicadores incompletos; no se fabricar\u00e1 una se\u00f1al.")
     cndl, st = candle_data(d), structure_data(d)
     advanced = advanced_market_context(d)
     fast = short_term_activity_context(d)
     blocks = build_strategy_blocks(d,cndl,st,advanced,configuration)
+    extra_strategy_blocks = build_extra_strategy_blocks(d, cndl, st, advanced, fast)
+    blocks.update(extra_strategy_blocks)
     families = family_scores(blocks)
     families["temporalidades"] = mtf_score(frames)
     regime = configuration["regime"]
@@ -766,13 +865,16 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
         "tendencia":.14,"impulso":.12,"ruptura":.10,"reversion":.08,
         "price_action":.10,"estructura":.12,"flujo":.05,"temporalidades":.10,
         "perfil":.05,"presion_velas":.04,"estructura_avanzada":.07,
-        "volatilidad":.06,"sesion":.02,"actividad_corto_plazo":.08,
-        "trampas_falsas":.08,"confirmacion_ruptura":.06,"configuracion_adaptativa":.07,
+        "volatilidad":.05,"sesion":.02,"actividad_corto_plazo":.07,
+        "trampas_falsas":.08,"confirmacion_ruptura":.06,"configuracion_adaptativa":.06,
+         "estrategias_tendencia":.02,"estrategias_ruptura":.02,
+        "estrategias_reversion":.02,"estrategias_price_action":.02,
+        "estrategias_contexto":.02,
     }
     if regime.startswith("TENDENCIA"):
-        weights["tendencia"] += .025; weights["ruptura"] += .015; weights["confirmacion_ruptura"] += .025; weights["reversion"] -= .035
+        weights["tendencia"] += .025; weights["ruptura"] += .015; weights["confirmacion_ruptura"] += .025; weights["reversion"] -= .035; weights["estrategias_tendencia"] += .01; weights["estrategias_ruptura"] += .01; weights["estrategias_reversion"] -= .01
     elif regime in ("RANGO","LATERAL"):
-        weights["reversion"] += .04; weights["trampas_falsas"] += .025; weights["tendencia"] -= .025; weights["ruptura"] -= .02; weights["confirmacion_ruptura"] -= .02
+        weights["reversion"] += .04; weights["trampas_falsas"] += .025; weights["tendencia"] -= .025; weights["ruptura"] -= .02; weights["confirmacion_ruptura"] -= .02; weights["estrategias_reversion"] += .01; weights["estrategias_tendencia"] -= .005; weights["estrategias_ruptura"] -= .005
     total_w = sum(weights.values())
     weights = {k:v/total_w for k,v in weights.items()}
     base_signed = float(sum(families[k]*weights[k] for k in weights))
@@ -785,12 +887,12 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
         quote["anchor_used"] = True
         if pips <= MAX_QUOTEX_DIFF_PIPS:
             quote["anchor_weight"] = .14
-            quote["warning"] = "Cotizaciones dentro del margen configurado; precio Quotex incorporado al reanÃ¡lisis."
+            quote["warning"] = "Cotizaciones dentro del margen configurado; precio Quotex incorporado al rean\u00e1lisis."
         else:
             quote["anchor_weight"] = .05
             quote["warning"] = f"Diferencia alta ({pips:.1f} pips); el precio Quotex influye con peso reducido porque las fuentes no coinciden bien."
     elif quotex_price is None:
-        quote["warning"] = "No se proporcionÃ³ precio de Quotex; anÃ¡lisis basado en Twelve Data."
+        quote["warning"] = "No se proporcion\u00f3 precio de Quotex; an\u00e1lisis basado en Twelve Data."
     else:
         quote["warning"] = "No se obtuvo el precio puntual de Twelve Data; no se puede validar el anclaje."
 
@@ -803,7 +905,7 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
     screenshot_price = None
     screenshot_price_diff_pips = None
     chart_used = False
-    chart_note = "No se recibiÃ³ captura del grÃ¡fico."
+    chart_note = "No se recibi\u00f3 captura del gr\u00e1fico."
     if chart_context:
         seen_symbol = str(chart_context.get("symbol_seen") or "").upper().replace(" ", "").replace("-", "/")
         expected_symbol = symbol.upper().replace(" ", "")
@@ -817,12 +919,12 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
             screenshot_price_diff_pips = abs(screenshot_price-float(reference_price))/pip_size(symbol)
             if screenshot_price_diff_pips > 3.0:
                 quality = 0.0
-                chart_note = f"Precio leÃ­do en captura difiere de la referencia por {screenshot_price_diff_pips:.1f} pips; se descarta sesgo visual."
+                chart_note = f"Precio le\u00eddo en captura difiere de la referencia por {screenshot_price_diff_pips:.1f} pips; se descarta sesgo visual."
         if symbol_match and tf_match and quality >= .50:
             chart_bias = .55*safe_float(chart_context.get("trend_bias"),0) + .45*safe_float(chart_context.get("candle_bias"),0)
             chart_bias = float(np.clip(chart_bias,-1,1)); chart_used = True
-            chart_note = str(chart_context.get("notes") or "Captura utilizada como confirmaciÃ³n visual secundaria.")[:220]
-        elif not chart_note.startswith("Precio leÃ­do"):
+            chart_note = str(chart_context.get("notes") or "Captura utilizada como confirmaci\u00f3n visual secundaria.")[:220]
+        elif not chart_note.startswith("Precio le\u00eddo"):
             chart_note = "Captura no incorporada: par/temporalidad no coinciden o calidad visual insuficiente."
 
     entry_validation = validate_quotex_entry(d, quotex_price, live_price, symbol, tf)
@@ -840,50 +942,52 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
     block_agree = sum(1 for v in active if v*side > 0)
     block_disagree = sum(1 for v in active if v*side < 0)
     family_consensus = agreeing/max(len(families),1)
-    active_consensus = block_agree/max(block_agree+block_disagree,1)
+    weighted_consensus = sum(weights.get(k, 0.0) for k, v in families.items() if v*side >= .12)
+    weighted_conflict = sum(weights.get(k, 0.0) for k, v in families.items() if v*side <= -.12)
     support = [k for k,v in families.items() if v*side > .12]
     against = [k for k,v in families.items() if v*side < -.12]
-    # Fuerza tÃ©cnica transparente; no es probabilidad de acierto ni se fija en 85/90.
-    technical_strength = 50 + 45*(.50*abs(final_signed)+.30*family_consensus+.20*active_consensus)
+    # Puntuacion heuristica ponderada por familias; no es probabilidad estadistica.
+    technical_strength = 50 + 45*(.60*abs(final_signed)+.40*weighted_consensus)
+    technical_strength -= min(6.0, weighted_conflict*8.0)
     if len(against) >= 4:
         technical_strength -= min(8, len(against) * 1.25)
     if quotex_price is not None and not entry_validation["valid"]:
         technical_strength -= 5
     technical_strength = float(np.clip(technical_strength,50,95))
     if technical_strength >= 78 and len(support) >= 7:
-        quality = "CONFLUENCIA TÃCNICA ALTA"
+        quality = "CONFLUENCIA T\u00c9CNICA ALTA"
     elif technical_strength >= 67:
-        quality = "CONFLUENCIA TÃCNICA MODERADA"
+        quality = "CONFLUENCIA T\u00c9CNICA MODERADA"
     else:
-        quality = "CONFLUENCIA TÃCNICA BAJA â direcciÃ³n elegida por balance comparativo"
+        quality = "CONFLUENCIA T\u00c9CNICA BAJA \u2014 direcci\u00f3n elegida por balance comparativo"
 
-    # La direcciÃ³n siempre se entrega; la confirmaciÃ³n de entrada se evalÃºa aparte.
-    # Si el usuario proporcionÃ³ precio Quotex, ese precio debe pasar la validaciÃ³n.
+    # La direcci\u00f3n siempre se entrega; la confirmaci\u00f3n de entrada se eval\u00faa aparte.
+    # Si el usuario proporcion\u00f3 precio Quotex, ese precio debe pasar la validaci\u00f3n.
     entry_reasons = []
     entry_confirmed = True
     if technical_strength < 74:
         entry_confirmed = False
-        entry_reasons.append("fuerza tÃ©cnica inferior a 74/100")
+        entry_reasons.append("confianza estimada inferior al umbral interno")
     if len(support) < 6:
         entry_confirmed = False
-        entry_reasons.append("pocas familias independientes apoyan la direcciÃ³n")
+        entry_reasons.append("pocas familias independientes apoyan la direcci\u00f3n")
     if disagreeing > 3:
         entry_confirmed = False
-        entry_reasons.append("demasiadas familias contradicen la direcciÃ³n")
+        entry_reasons.append("demasiadas familias contradicen la direcci\u00f3n")
     if comparison["gap"] < 14:
         entry_confirmed = False
-        entry_reasons.append("CALL y PUT estÃ¡n demasiado parejos")
+        entry_reasons.append("CALL y PUT est\u00e1n demasiado parejos")
     if quotex_price is not None and not entry_validation["valid"]:
         entry_confirmed = False
-        entry_reasons.append("el precio de Quotex no pasÃ³ la validaciÃ³n")
+        entry_reasons.append("el precio de Quotex no pas\u00f3 la validaci\u00f3n")
     if not entry_reasons:
-        entry_reasons.append("confluencia suficiente segÃºn los filtros tÃ©cnicos")
+        entry_reasons.append("coincidencia suficiente seg\u00fan los filtros internos")
     return {
         "direction":direction,"confidence":technical_strength,"quality":quality,
         "entry_confirmed":entry_confirmed,"entry_reasons":entry_reasons,
         "regime":regime,"families":families,"weights":weights,"blocks":blocks,
         "support":support,"against":against,"active_blocks":len(active),
-        "block_agree":block_agree,"block_disagree":block_disagree,
+        "block_agree":block_agree,"block_disagree":block_disagree,"weighted_consensus":weighted_consensus,"weighted_conflict":weighted_conflict,
         "price":float(r.close),"analysis_price":float(quotex_price if quotex_price is not None else (live_price if live_price is not None else r.close)),
         "quote":quote,"entry_validation":entry_validation,"comparison":comparison,
         "anchor_score":anchor,"chart_bias":chart_bias,"chart_used":chart_used,
@@ -897,6 +1001,7 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
           "atr":float(r.adaptive_atr)},
         "rsi":float(r.rsi14),"adx":float(r.adx),"candle":cndl,
     }
+
 
 
 # ============================== TELEGRAM UI ==============================
@@ -913,65 +1018,76 @@ def timeframe_keyboard():
     ])
 
 async def start(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("ð¤ BOT DE ANÃLISIS FOREX\n\nUsa /analizar para comenzar.\n/cancelar para detener el proceso.")
+    await update.message.reply_text("\U0001f916 BOT DE AN\u00c1LISIS FOREX\n\nUsa /analizar para comenzar.\n/cancelar para detener el proceso.")
 
 async def analizar(update:Update,context:ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     try:
-        await update.message.reply_text("ð Consultando los pares Forex disponibles...")
+        await update.message.reply_text("\U0001f50e Consultando los pares Forex disponibles...")
         pairs = await get_forex_pairs()
         USER_STATE[uid] = {"step":"pair"}
         await update.message.reply_text("Selecciona el par:",reply_markup=pairs_keyboard(pairs))
     except Exception as exc:
         logger.exception("Error cargando pares")
-        await update.message.reply_text(f"â ï¸ No pude cargar los pares.\n{str(exc)[:250]}")
+        await update.message.reply_text(f"\u26a0\ufe0f No pude cargar los pares.\n{str(exc)[:250]}")
 
 async def cancelar(update:Update,context:ContextTypes.DEFAULT_TYPE):
     USER_STATE.pop(update.effective_user.id,None)
     await update.message.reply_text("Proceso cancelado. Usa /analizar para comenzar.")
 
-def build_signal_message(symbol,tf,result):
+def build_signal_message(symbol, tf, result):
     direction = result["direction"]
     is_call = direction == "CALL"
-    color = "ð¢" if is_call else "ð´"
+    color = "\U0001f7e2" if is_call else "\U0001f534"
     entry = result.get("entry_confirmed", False)
-    entry_label = "â ENTRADA CON CONFIRMACIÃN" if entry else "â ï¸ DIRECCIÃN DETECTADA â ENTRADA NO CONFIRMADA"
-    time_text = next_candle_time(tf).strftime("%H:%M UTC")
+    entry_label = "\u2705 ENTRADA CONFIRMADA POR LOS FILTROS" if entry else "\u26a0\ufe0f DIRECCI\u00d3N DETECTADA; ENTRADA NO CONFIRMADA"
     config = result["configuration"]
-    support = [x.replace("_", " ").title() for x in result["support"][:3]]
-    against = [x.replace("_", " ").title() for x in result["against"][:2]]
+    family_labels = {"tendencia":"Tendencia", "impulso":"Impulso", "ruptura":"Rupturas",
+                     "reversion":"Reversiones", "price_action":"Velas y precio",
+                     "estructura":"Estructura", "flujo":"Flujo", "temporalidades":"Temporalidades",
+                     "perfil":"Perfil", "presion_velas":"Presion de velas",
+                     "estructura_avanzada":"Estructura avanzada", "volatilidad":"Volatilidad",
+                     "sesion":"Sesion", "actividad_corto_plazo":"Actividad rapida",
+                     "trampas_falsas":"Trampas", "confirmacion_ruptura":"Ruptura confirmada",
+                     "configuracion_adaptativa":"Indicadores adaptados",
+                     "estrategias_tendencia":"Estrategias de tendencia",
+                     "estrategias_ruptura":"Estrategias de ruptura",
+                     "estrategias_reversion":"Estrategias de reversion",
+                     "estrategias_price_action":"Estrategias de velas",
+                     "estrategias_contexto":"Estrategias de contexto"}
+    support = [family_labels.get(x, x.replace("_", " ").title()) for x in result["support"][:3]]
+    against = [family_labels.get(x, x.replace("_", " ").title()) for x in result["against"][:2]]
+    confidence_label = "Confianza estimada del an\u00e1lisis"
     lines = [
-        "ð£ SEÃAL FOREX",
-        f"ð {symbol}  |  â± {tf}",
+        "\U0001f4e3 SE\u00d1AL FOREX",
+        f"\U0001f30d {symbol}  |  \u23f1 {tf}",
         "",
-        f"{color} {direction} â {'SUBE' if is_call else 'BAJA'}",
+        f"{color} {direction} \u2014 {'SUBE' if is_call else 'BAJA'}",
         entry_label,
         "",
-        f"ð¯ Fuerza tÃ©cnica: {result['confidence']:.0f}/100",
-        f"ð Mercado: {config['regime']} | Volatilidad: {config['volatility_state']}",
-        f"ð PrÃ³xima vela: {time_text}",
-        f"â Tiempo orientativo: {TIMEFRAMES[tf]['minutes']} minuto(s)",
+        f"\U0001f3af {confidence_label}: {result['confidence']:.0f}/100",
+        f"\U0001f4c8 Mercado: {config['regime']} | Volatilidad: {config['volatility_state']}",
+        f"\U0001f552 Pr\u00f3xima vela: {next_candle_time(tf).strftime('%H:%M UTC')}",
+        f"\u231b Horizonte orientativo: {TIMEFRAMES[tf]['minutes']} minuto(s)",
         "",
-        "ð Â¿Por quÃ©?",
-        "A favor: " + (", ".join(support) if support else "pocas confirmaciones"),
-        "En contra: " + (", ".join(against) if against else "sin contradicciones fuertes"),
+        "\U0001f4ca RESUMEN",
+        "A favor: " + (", ".join(support) if support else "confirmaciones limitadas"),
+        "En contra: " + (", ".join(against) if against else "sin contradicciones dominantes"),
         "",
-        "âï¸ Indicadores ajustados para este anÃ¡lisis:",
-        f"EMA {config['ema_fast']}/{config['ema_slow']} Â· RSI {config['rsi_period']} Â· MACD {config['macd_fast']}/{config['macd_slow']}/{config['macd_signal']} Â· ADX {config['adx_period']}",
+        f"\u2699\ufe0f Indicadores seleccionados: EMA {config['ema_fast']}/{config['ema_slow']} \u00b7 RSI {config['rsi_period']} \u00b7 MACD {config['macd_fast']}/{config['macd_slow']}/{config['macd_signal']} \u00b7 ADX {config['adx_period']}",
     ]
     q = result["quote"]
     if q.get("quotex") is not None:
-        lines.append(f"ð± Precio Quotex: {api_price_format(symbol, q['quotex'])}")
-    if q.get("twelve") is not None:
-        lines.append(f"ð± Precio de referencia: {api_price_format(symbol, q['twelve'])}")
-    if q.get("warning"):
-        lines.append("â ï¸ " + q["warning"])
+        lines.append(f"\U0001f4b1 Precio Quotex: {api_price_format(symbol, q['quotex'])}")
+    elif q.get("twelve") is not None:
+        lines.append(f"\U0001f4b1 Precio de referencia: {api_price_format(symbol, q['twelve'])}")
+    if q.get("warning") and q.get("quotex") is not None:
+        lines.append("\u26a0\ufe0f " + q["warning"])
     if not entry:
-        lines.append("")
-        lines.append("Motivo: " + "; ".join(result.get("entry_reasons", [])) + ".")
+        lines.append("Motivo: " + "; ".join(result.get("entry_reasons", [])[:2]) + ".")
     lines += [
         "",
-        "La fuerza tÃ©cnica no es una probabilidad de ganar. CALL/PUT indica la direcciÃ³n dominante; la confirmaciÃ³n es un filtro separado."
+        "La confianza es una puntuaci\u00f3n orientativa de confluencia, NO un porcentaje estad\u00edstico de acierto. Se calibrar\u00e1 con resultados hist\u00f3ricos."
     ]
     return "\n".join(lines)
 
@@ -980,87 +1096,101 @@ def build_configuration_message(symbol, tf, result):
     c = result["configuration"]
     a = result["adaptive_readings"]
     return "\n".join([
-        "âï¸ CONFIGURACIÃN DINÃMICA DE INDICADORES",
+        "\u2699\ufe0f CONFIGURACI\u00d3N DIN\u00c1MICA DE INDICADORES",
         f"Par: {symbol} | Temporalidad: {tf}",
         f"Perfil: {c['regime']} | Volatilidad: {c['volatility_state']} ({c['atr_ratio']:.2f}x)",
-        f"EMA rÃ¡pida/lenta: {c['ema_fast']}/{c['ema_slow']} | lecturas: {a['ema_fast']:.6f}/{a['ema_slow']:.6f}",
-        f"RSI: perÃ­odo {c['rsi_period']} | lectura {a['rsi']:.1f} | sobreventa {c['rsi_oversold']} / sobrecompra {c['rsi_overbought']}",
+        f"EMA r\u00e1pida/lenta: {c['ema_fast']}/{c['ema_slow']} | lecturas: {a['ema_fast']:.6f}/{a['ema_slow']:.6f}",
+        f"RSI: per\u00edodo {c['rsi_period']} | lectura {a['rsi']:.1f} | sobreventa {c['rsi_oversold']} / sobrecompra {c['rsi_overbought']}",
         f"MACD: {c['macd_fast']}/{c['macd_slow']}/{c['macd_signal']} | histograma {a['macd_hist']:+.6f}",
-        f"Bandas Bollinger: {c['bb_period']} perÃ­odos, {c['bb_deviations']:.1f} desviaciones | superior {a['bb_upper']:.6f}, inferior {a['bb_lower']:.6f}",
-        f"ATR: perÃ­odo {c['atr_period']} | lectura {a['atr']:.6f}",
-        f"ADX/DI: perÃ­odo {c['adx_period']} | ADX {a['adx']:.1f}, +DI {a['pdi']:.1f}, -DI {a['mdi']:.1f}",
-        f"Donchian: {c['donchian_period']} perÃ­odos | techo {a['donchian_high']:.6f}, suelo {a['donchian_low']:.6f}",
-        "Indicadores fijos complementarios: EMA 5/9/12/20/21/26/50/100/200; SMA 20/50/100/200; RSI 7/9/14/21; MACD 12/26/9; Bollinger 20 y 2 desviaciones; ATR 14; ADX/DI 14; EstocÃ¡stico 14/3; CCI 20; Williams %R 14; ROC 5/10; Momentum 10; Donchian 20; Keltner EMA20 Â± 2 ATR; Z-score 30; regresiÃ³n 20; Ichimoku 9/26/52; VWAP/OBV solo si el proveedor entrega volumen.",
-        "Bloques de contexto: patrones de velas, BOS, barridos de liquidez aproximados, mÃ¡ximos/mÃ­nimos iguales, FVG aproximado, oferta/demanda aproximada, premium/discount, Fibonacci, perfil POC proxy, presiÃ³n de vela proxy, swings HH-HL/LH-LL, ruptura/retest, sesiones, velocidad 1/3/5 velas, expansiÃ³n, trampas y seguimiento de ruptura.",
-        "Motivo de selecciÃ³n: " + c["selection_reason"],
-        "Nota: configuraciÃ³n adaptativa por reglas transparentes; no es optimizaciÃ³n entrenada ni garantiza rentabilidad. Los parÃ¡metros se deben validar con backtesting fuera de muestra."
+        f"Bandas Bollinger: {c['bb_period']} per\u00edodos, {c['bb_deviations']:.1f} desviaciones | superior {a['bb_upper']:.6f}, inferior {a['bb_lower']:.6f}",
+        f"ATR: per\u00edodo {c['atr_period']} | lectura {a['atr']:.6f}",
+        f"ADX/DI: per\u00edodo {c['adx_period']} | ADX {a['adx']:.1f}, +DI {a['pdi']:.1f}, -DI {a['mdi']:.1f}",
+        f"Donchian: {c['donchian_period']} per\u00edodos | techo {a['donchian_high']:.6f}, suelo {a['donchian_low']:.6f}",
+        "Indicadores fijos complementarios: EMA 5/9/12/20/21/26/50/100/200; SMA 20/50/100/200; RSI 7/9/14/21; MACD 12/26/9; Bollinger 20 y 2 desviaciones; ATR 14; ADX/DI 14; Estoc\u00e1stico 14/3; CCI 20; Williams %R 14; ROC 5/10; Momentum 10; Donchian 20; Keltner EMA20 \u00b1 2 ATR; Z-score 30; regresi\u00f3n 20; Ichimoku 9/26/52; VWAP/OBV solo si el proveedor entrega volumen.",
+        "Bloques de contexto: patrones de velas, BOS, barridos de liquidez aproximados, m\u00e1ximos/m\u00ednimos iguales, FVG aproximado, oferta/demanda aproximada, premium/discount, Fibonacci, perfil POC proxy, presi\u00f3n de vela proxy, swings HH-HL/LH-LL, ruptura/retest, sesiones, velocidad 1/3/5 velas, expansi\u00f3n, trampas y seguimiento de ruptura.",
+        "Motivo de selecci\u00f3n: " + c["selection_reason"],
+        "Nota: configuraci\u00f3n adaptativa por reglas transparentes; no es optimizaci\u00f3n entrenada ni garantiza rentabilidad. Los par\u00e1metros se deben validar con backtesting fuera de muestra."
     ])
 
 
 
 BLOCK_DESCRIPTIONS = {
-    "EMA 9/20":"compara medias rÃ¡pidas para detectar direcciÃ³n corta.", "EMA 20/50":"mide la tendencia intermedia.",
+    "EMA 9/20":"compara medias r\u00e1pidas para detectar direcci\u00f3n corta.", "EMA 20/50":"mide la tendencia intermedia.",
     "EMA 50/200":"identifica sesgo tendencial amplio.", "SMA 20/50":"contrasta medias simples de corto y medio plazo.",
-    "SMA 50/200":"contrasta la estructura de tendencia mÃ¡s amplia.", "MACD cruce":"comprueba cruce entre lÃ­nea MACD y seÃ±al.",
-    "MACD histograma":"mide aceleraciÃ³n o pÃ©rdida de impulso MACD.", "ADX + DI":"filtra fuerza de tendencia y direcciÃ³n +DI/-DI.",
+    "SMA 50/200":"contrasta la estructura de tendencia m\u00e1s amplia.", "MACD cruce":"comprueba cruce entre l\u00ednea MACD y se\u00f1al.",
+    "MACD histograma":"mide aceleraci\u00f3n o p\u00e9rdida de impulso MACD.", "ADX + DI":"filtra fuerza de tendencia y direcci\u00f3n +DI/-DI.",
     "Ichimoku nube":"compara precio con la nube de equilibrio Ichimoku.", "Heikin Ashi":"suaviza el sesgo de las velas.",
-    "RSI 7":"mide impulso muy corto.", "RSI 9":"mide impulso corto.", "RSI 14":"mide impulso estÃ¡ndar.",
-    "RSI 21":"mide impulso mÃ¡s lento.", "EstocÃ¡stico":"compara cierre con el rango reciente y su seÃ±al.",
-    "CCI":"detecta desviaciÃ³n del precio respecto a su media.", "Williams %R":"ubica el cierre dentro del rango reciente.",
+    "RSI 7":"mide impulso muy corto.", "RSI 9":"mide impulso corto.", "RSI 14":"mide impulso est\u00e1ndar.",
+    "RSI 21":"mide impulso m\u00e1s lento.", "Estoc\u00e1stico":"compara cierre con el rango reciente y su se\u00f1al.",
+    "CCI":"detecta desviaci\u00f3n del precio respecto a su media.", "Williams %R":"ubica el cierre dentro del rango reciente.",
     "ROC 5/10":"compara cambio porcentual a 5 y 10 velas.", "Momentum 10":"mide desplazamiento neto de 10 velas.",
     "Donchian breakout":"detecta cierre fuera del canal previo.", "Bollinger breakout":"detecta salida de las bandas Bollinger.",
-    "Keltner breakout":"detecta salida del canal Keltner ajustado por ATR.", "BB squeeze":"busca compresiÃ³n de bandas y posible expansiÃ³n.",
-    "ATR expansiÃ³n":"compara volatilidad actual con su historial reciente.", "RegresiÃ³n pendiente":"estima pendiente lineal del precio.",
-    "Eficiencia direccional":"distingue desplazamiento direccional de movimiento errÃ¡tico.",
+    "Keltner breakout":"detecta salida del canal Keltner ajustado por ATR.", "BB squeeze":"busca compresi\u00f3n de bandas y posible expansi\u00f3n.",
+    "ATR expansi\u00f3n":"compara volatilidad actual con su historial reciente.", "Regresi\u00f3n pendiente":"estima pendiente lineal del precio.",
+    "Eficiencia direccional":"distingue desplazamiento direccional de movimiento err\u00e1tico.",
     "Bollinger reentrada":"detecta regreso al interior tras cierre fuera de banda.",
-    "RSI extremo":"marca zonas RSI de sobreventa o sobrecompra.", "Z-score":"mide distancia estadÃ­stica del precio respecto a su media.",
-    "Stoch extremo":"busca giro del estocÃ¡stico en zonas extremas.", "CCI extremo":"busca extremos del CCI.",
-    "Williams extremo":"busca extremos de Williams %R.", "Envolvente":"detecta patrÃ³n envolvente alcista o bajista.",
-    "Pin bar":"detecta rechazo de precio mediante mecha larga.", "Marubozu":"detecta vela de cuerpo amplio y mechas pequeÃ±as.",
-    "Tres velas":"comprueba tres cierres consecutivos en la misma direcciÃ³n.",
-    "Rechazo de nivel":"detecta barrido y recuperaciÃ³n/rechazo de mÃ¡ximo o mÃ­nimo previo.",
+    "RSI extremo":"marca zonas RSI de sobreventa o sobrecompra.", "Z-score":"mide distancia estad\u00edstica del precio respecto a su media.",
+    "Stoch extremo":"busca giro del estoc\u00e1stico en zonas extremas.", "CCI extremo":"busca extremos del CCI.",
+    "Williams extremo":"busca extremos de Williams %R.", "Envolvente":"detecta patr\u00f3n envolvente alcista o bajista.",
+    "Pin bar":"detecta rechazo de precio mediante mecha larga.", "Marubozu":"detecta vela de cuerpo amplio y mechas peque\u00f1as.",
+    "Tres velas":"comprueba tres cierres consecutivos en la misma direcci\u00f3n.",
+    "Rechazo de nivel":"detecta barrido y recuperaci\u00f3n/rechazo de m\u00e1ximo o m\u00ednimo previo.",
     "BOS estructura":"detecta ruptura de estructura por cierre.", "FVG":"marca desequilibrio aproximado entre velas.",
-    "Oferta/demanda":"busca proximidad a extremos recientes con reacciÃ³n de vela.",
+    "Oferta/demanda":"busca proximidad a extremos recientes con reacci\u00f3n de vela.",
     "Premium/discount":"ubica el precio por encima o debajo del punto medio del rango.",
     "Volumen/OBV":"usa OBV solo si el proveedor entrega volumen utilizable.",
     "VWAP proveedor":"compara precio con VWAP calculado usando volumen informado.",
-    "Cruce EMA pullback":"busca retroceso y recuperaciÃ³n de EMA en direcciÃ³n de tendencia.",
-    "Divergencia RSI simple":"compara direcciÃ³n reciente del precio y RSI para divergencia bÃ¡sica.",
-    "Perfil POC":"compara precio con nodo de mayor concentraciÃ³n; proxy si no hay volumen real.",
-    "Zona de valor":"comprueba si precio sale del Ã¡rea de valor aproximada.",
-    "PresiÃ³n de vela proxy":"estima presiÃ³n compradora/vendedora con cuerpo y rango de velas.",
-    "Estructura HH-HL/LH-LL":"evalÃºa secuencia de mÃ¡ximos y mÃ­nimos oscilantes.",
+    "Cruce EMA pullback":"busca retroceso y recuperaci\u00f3n de EMA en direcci\u00f3n de tendencia.",
+    "Divergencia RSI simple":"compara direcci\u00f3n reciente del precio y RSI para divergencia b\u00e1sica.",
+    "Perfil POC":"compara precio con nodo de mayor concentraci\u00f3n; proxy si no hay volumen real.",
+    "Zona de valor":"comprueba si precio sale del \u00e1rea de valor aproximada.",
+    "Presi\u00f3n de vela proxy":"estima presi\u00f3n compradora/vendedora con cuerpo y rango de velas.",
+    "Estructura HH-HL/LH-LL":"eval\u00faa secuencia de m\u00e1ximos y m\u00ednimos oscilantes.",
     "Retroceso Fibonacci":"ubica precio respecto a zona media y nivel 61.8% del rango reciente.",
     "Ruptura y retesteo":"busca ruptura previa y prueba de su nivel.",
-    "ExpansiÃ³n de volatilidad":"compara ATR actual con mediana reciente.",
-    "Impulso de sesiÃ³n":"resume direcciÃ³n media de velas recientes en sesiÃ³n UTC aproximada.",
+    "Expansi\u00f3n de volatilidad":"compara ATR actual con mediana reciente.",
+    "Impulso de sesi\u00f3n":"resume direcci\u00f3n media de velas recientes en sesi\u00f3n UTC aproximada.",
     "Velocidad 1-3-5 velas":"compara desplazamiento a 1, 3 y 5 velas normalizado por ATR.",
     "Racha impulsiva corta":"detecta tres cierres consecutivos con desplazamiento suficiente.",
-    "ExpansiÃ³n intrabar":"detecta rango de vela expandido y cuerpo direccional.",
+    "Expansi\u00f3n intrabar":"detecta rango de vela expandido y cuerpo direccional.",
     "Falsa ruptura alcista":"busca barrido sobre resistencia con cierre de vuelta debajo.",
     "Falsa ruptura bajista":"busca barrido bajo soporte con cierre de vuelta encima.",
-    "Ruptura sin seguimiento alcista":"detecta pÃ©rdida rÃ¡pida del nivel tras ruptura alcista.",
-    "Ruptura sin seguimiento bajista":"detecta recuperaciÃ³n rÃ¡pida del nivel tras ruptura bajista.",
+    "Ruptura sin seguimiento alcista":"detecta p\u00e9rdida r\u00e1pida del nivel tras ruptura alcista.",
+    "Ruptura sin seguimiento bajista":"detecta recuperaci\u00f3n r\u00e1pida del nivel tras ruptura bajista.",
     "Trampa de mecha superior":"detecta rechazo vendedor por mecha superior dominante.",
     "Trampa de mecha inferior":"detecta rechazo comprador por mecha inferior dominante.",
     "Ruptura confirmada alcista":"exige cierre sobre rango, margen ATR y cuerpo comprador amplio.",
     "Ruptura confirmada bajista":"exige cierre bajo rango, margen ATR y cuerpo vendedor amplio.",
-    "EMA adaptativa rÃ¡pida/lenta":"compara EMA seleccionadas para par, temporalidad y rÃ©gimen.",
-    "RSI adaptativo":"mide impulso usando el perÃ­odo elegido dinÃ¡micamente.",
-    "RSI adaptativo extremo":"aplica umbrales de sobrecompra/sobreventa segÃºn rÃ©gimen.",
-    "MACD adaptativo":"mide impulso con perÃ­odos MACD seleccionados dinÃ¡micamente.",
-    "ADX/DI adaptativo":"mide fuerza y direcciÃ³n con perÃ­odo ADX adaptado.",
-    "Bandas adaptativas":"detecta expansiÃ³n fuera de Bollinger con perÃ­odo/desviaciÃ³n adaptados.",
+    "EMA adaptativa r\u00e1pida/lenta":"compara EMA seleccionadas para par, temporalidad y r\u00e9gimen.",
+    "RSI adaptativo":"mide impulso usando el per\u00edodo elegido din\u00e1micamente.",
+    "RSI adaptativo extremo":"aplica umbrales de sobrecompra/sobreventa seg\u00fan r\u00e9gimen.",
+    "MACD adaptativo":"mide impulso con per\u00edodos MACD seleccionados din\u00e1micamente.",
+    "ADX/DI adaptativo":"mide fuerza y direcci\u00f3n con per\u00edodo ADX adaptado.",
+    "Bandas adaptativas":"detecta expansi\u00f3n fuera de Bollinger con per\u00edodo/desviaci\u00f3n adaptados.",
     "Canal adaptativo":"detecta ruptura del canal Donchian con ventana adaptada.",
-    "ATR adaptativo":"mide rango verdadero con perÃ­odo adaptado a temporalidad/volatilidad."
+    "ATR adaptativo":"mide rango verdadero con per\u00edodo adaptado a temporalidad/volatilidad."
 }
+
+for _strategy_name in [
+    "Estrategia EMA 9/21 pullback", "Estrategia triple EMA", "Estrategia SuperTrend proxy",
+    "Estrategia MACD con EMA", "Estrategia ADX continuacion", "Estrategia RSI pullback tendencia",
+    "Estrategia squeeze breakout", "Estrategia Donchian ruptura", "Estrategia Keltner ruptura",
+    "Estrategia expansion ATR", "Estrategia Bollinger RSI", "Estrategia Estocastico giro",
+    "Estrategia CCI extremo", "Estrategia Williams giro", "Estrategia ZScore retorno",
+    "Estrategia engulfing en zona", "Estrategia pinbar en zona", "Estrategia inside bar ruptura",
+    "Estrategia reversal tres velas", "Estrategia barrido liquidez", "Estrategia falsa ruptura",
+    "Estrategia Ichimoku tendencia", "Estrategia Fibonacci retroceso",
+    "Estrategia VWAP recuperacion", "Estrategia ROC aceleracion"
+]:
+    BLOCK_DESCRIPTIONS.setdefault(_strategy_name, "eval\u00faa una regla adicional de tendencia, ruptura, reversi\u00f3n, acci\u00f3n del precio o contexto; requiere validaci\u00f3n hist\u00f3rica.")
+
 
 
 def build_block_audit(result):
     side = result["direction"]
-    lines = ["ð§¾ AUDITORÃA DE TODOS LOS BLOQUES", f"DirecciÃ³n comparada: {side} ({'SUBE' if side=='CALL' else 'BAJA'})", "Cada bloque muestra su voto tÃ©cnico actual; NEUTRO significa que no detectÃ³ una condiciÃ³n clara."]
+    lines = ["\U0001f9fe AUDITOR\u00cdA DE TODOS LOS BLOQUES", f"Direcci\u00f3n comparada: {side} ({'SUBE' if side=='CALL' else 'BAJA'})", "Cada bloque muestra su voto t\u00e9cnico actual; NEUTRO significa que no detect\u00f3 una condici\u00f3n clara."]
     for family, names in FAMILY_MAP.items():
-        lines.append(f"\nã{family.upper()}ã")
+        lines.append(f"\n\u3010{family.upper()}\u3011")
         for name in names:
             value = safe_float(result["blocks"].get(name, 0))
             if value == 0:
@@ -1069,8 +1199,8 @@ def build_block_audit(result):
                 state = "A FAVOR CALL / SUBE" if side == "CALL" else "EN CONTRA DE PUT"
             else:
                 state = "A FAVOR PUT / BAJA" if side == "PUT" else "EN CONTRA DE CALL"
-            description = BLOCK_DESCRIPTIONS.get(name, "evalÃºa una condiciÃ³n tÃ©cnica del mercado.")
-            lines.append(f"â¢ {name}: {description} Resultado: {state}.")
+            description = BLOCK_DESCRIPTIONS.get(name, "eval\u00faa una condici\u00f3n t\u00e9cnica del mercado.")
+            lines.append(f"\u2022 {name}: {description} Resultado: {state}.")
     return "\n".join(lines)
 
 
@@ -1089,7 +1219,7 @@ def split_telegram_text(text, limit=3800):
 
 
 async def run_analysis_and_send(message,symbol,tf,quotex_price=None,chart_context=None):
-    status = await message.reply_text(f"â³ Analizando {symbol} {tf}: bloques tÃ©cnicos ampliados, precio Quotex y temporalidades...")
+    status = await message.reply_text(f"\u23f3 Analizando {symbol} {tf}: bloques t\u00e9cnicos ampliados, precio Quotex y temporalidades...")
     try:
         frames_task = get_analysis_frames(symbol)
         price_task = get_live_twelve_price(symbol)
@@ -1102,11 +1232,11 @@ async def run_analysis_and_send(message,symbol,tf,quotex_price=None,chart_contex
         if tf not in frames_result:
             raise RuntimeError(f"No hay velas suficientes para {tf}.")
         result = analyze_market(frames_result,tf,symbol,quotex_price,live_price,chart_context)
-        # Telegram recibe un resumen claro. La auditorÃ­a extensa ya no se envÃ­a automÃ¡ticamente.
+        # Telegram recibe un resumen claro. La auditor\u00eda extensa ya no se env\u00eda autom\u00e1ticamente.
         await message.reply_text(build_signal_message(symbol,tf,result))
     except Exception as exc:
         logger.exception("Error analizando %s %s",symbol,tf)
-        await message.reply_text(f"â ï¸ No se pudo completar el anÃ¡lisis; no se inventarÃ¡ una entrada.\n{str(exc)[:250]}")
+        await message.reply_text(f"\u26a0\ufe0f No se pudo completar el an\u00e1lisis; no se inventar\u00e1 una entrada.\n{str(exc)[:250]}")
     finally:
         try:
             await status.delete()
@@ -1132,8 +1262,8 @@ async def quote_price_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
                                      [InlineKeyboardButton("Cancelar",callback_data="CANCEL")]])
     await update.message.reply_text(
         f"Precio Quotex recibido: {api_price_format(state['symbol'],price)}\n\n"
-        "Ahora envÃ­ame una CAPTURA del grÃ¡fico de Quotex donde se vea el par y las velas. "
-        "La captura serÃ¡ una confirmaciÃ³n visual secundaria; Twelve Data seguirÃ¡ aportando los cÃ¡lculos numÃ©ricos.",
+        "Ahora env\u00edame una CAPTURA del gr\u00e1fico de Quotex donde se vea el par y las velas. "
+        "La captura ser\u00e1 una confirmaci\u00f3n visual secundaria; Twelve Data seguir\u00e1 aportando los c\u00e1lculos num\u00e9ricos.",
         reply_markup=keyboard)
 
 async def screenshot_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
@@ -1144,17 +1274,17 @@ async def screenshot_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
     photo = update.message.photo[-1] if update.message.photo else None
     document = update.message.document if update.message.document else None
     if not photo and not document:
-        await update.message.reply_text("EnvÃ­ame la captura como imagen JPG, PNG o WEBP, o pulsa Continuar sin captura.")
+        await update.message.reply_text("Env\u00edame la captura como imagen JPG, PNG o WEBP, o pulsa Continuar sin captura.")
         return
     if document and (document.mime_type not in ("image/jpeg", "image/png", "image/webp") or document.file_size and document.file_size > 12_000_000):
         await update.message.reply_text("El archivo debe ser JPG, PNG o WEBP y pesar menos de 12 MB.")
         return
     lock = get_user_lock(uid)
     if lock.locked():
-        await update.message.reply_text("Ya tienes un anÃ¡lisis en curso.")
+        await update.message.reply_text("Ya tienes un an\u00e1lisis en curso.")
         return
     async with lock:
-        status = await update.message.reply_text("ð¼ï¸ Revisando la captura y combinÃ¡ndola con los datos numÃ©ricos...")
+        status = await update.message.reply_text("\U0001f5bc\ufe0f Revisando la captura y combin\u00e1ndola con los datos num\u00e9ricos...")
         chart_context = None
         try:
             media = photo if photo else document
@@ -1164,7 +1294,7 @@ async def screenshot_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
             chart_context = await analyze_chart_screenshot(image_bytes,mime_type,state["symbol"],state["timeframe"])
         except Exception as exc:
             logger.warning("No se pudo analizar la captura: %s",exc)
-            await update.message.reply_text(f"â ï¸ No pude incorporar la captura: {str(exc)[:180]}\nContinuarÃ© con el precio que escribiste y las velas de Twelve Data.")
+            await update.message.reply_text(f"\u26a0\ufe0f No pude incorporar la captura: {str(exc)[:180]}\nContinuar\u00e9 con el precio que escribiste y las velas de Twelve Data.")
         USER_STATE.pop(uid,None)
         await run_analysis_and_send(update.message,state["symbol"],state["timeframe"],state.get("quotex_price"),chart_context)
         try: await status.delete()
@@ -1182,7 +1312,7 @@ async def button_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
         symbol = query.data.split(":",1)[1]
         state = USER_STATE.get(uid)
         if not state or state.get("step")!="pair" or symbol not in PAIR_CACHE:
-            await query.edit_message_text("SelecciÃ³n vencida o no vÃ¡lida. Usa /analizar.")
+            await query.edit_message_text("Selecci\u00f3n vencida o no v\u00e1lida. Usa /analizar.")
             return
         USER_STATE[uid] = {"step":"timeframe","symbol":symbol}
         await query.edit_message_text(f"Par seleccionado: {symbol}\n\nElige la temporalidad:",reply_markup=timeframe_keyboard())
@@ -1190,25 +1320,25 @@ async def button_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if query.data == "IMG:SKIP":
         state = USER_STATE.get(uid)
         if not state or state.get("step") != "quotex_screenshot":
-            await query.edit_message_text("La selecciÃ³n expirÃ³. Usa /analizar.")
+            await query.edit_message_text("La selecci\u00f3n expir\u00f3. Usa /analizar.")
             return
         USER_STATE.pop(uid,None)
         lock = get_user_lock(uid)
         if lock.locked():
-            await query.edit_message_text("Ya tienes un anÃ¡lisis en curso.")
+            await query.edit_message_text("Ya tienes un an\u00e1lisis en curso.")
             return
         async with lock:
-            await query.edit_message_text("â³ Analizando precio Quotex y velas de Twelve Data sin captura...")
+            await query.edit_message_text("\u23f3 Analizando precio Quotex y velas de Twelve Data sin captura...")
             await run_analysis_and_send(query.message,state["symbol"],state["timeframe"],state.get("quotex_price"),None)
         return
     if query.data.startswith("TF:"):
         tf = query.data.split(":",1)[1]
         state = USER_STATE.get(uid)
         if not state or state.get("step")!="timeframe":
-            await query.edit_message_text("La selecciÃ³n expirÃ³. Usa /analizar.")
+            await query.edit_message_text("La selecci\u00f3n expir\u00f3. Usa /analizar.")
             return
         if tf not in ("M1","M5","M10"):
-            await query.edit_message_text("Temporalidad no vÃ¡lida. Usa M1, M5 o M10.")
+            await query.edit_message_text("Temporalidad no v\u00e1lida. Usa M1, M5 o M10.")
             return
         USER_STATE[uid] = {"step":"quotex_price","symbol":state["symbol"],"timeframe":tf}
         keyboard = InlineKeyboardMarkup([
@@ -1225,15 +1355,15 @@ async def button_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if query.data == "QPX:SKIP":
         state = USER_STATE.get(uid)
         if not state or state.get("step")!="quotex_price":
-            await query.edit_message_text("La selecciÃ³n expirÃ³. Usa /analizar.")
+            await query.edit_message_text("La selecci\u00f3n expir\u00f3. Usa /analizar.")
             return
         USER_STATE.pop(uid,None)
         lock = get_user_lock(uid)
         if lock.locked():
-            await query.edit_message_text("Ya tienes un anÃ¡lisis en curso.")
+            await query.edit_message_text("Ya tienes un an\u00e1lisis en curso.")
             return
         async with lock:
-            await query.edit_message_text("â³ Analizando sin comparaciÃ³n manual de Quotex...")
+            await query.edit_message_text("\u23f3 Analizando sin comparaci\u00f3n manual de Quotex...")
             await run_analysis_and_send(query.message,state["symbol"],state["timeframe"],None)
 
 async def error_handler(update,context):
