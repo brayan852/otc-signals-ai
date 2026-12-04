@@ -856,8 +856,31 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
         quality = "CONFLUENCIA TÃCNICA MODERADA"
     else:
         quality = "CONFLUENCIA TÃCNICA BAJA â direcciÃ³n elegida por balance comparativo"
+
+    # La direcciÃ³n siempre se entrega; la confirmaciÃ³n de entrada se evalÃºa aparte.
+    # Si el usuario proporcionÃ³ precio Quotex, ese precio debe pasar la validaciÃ³n.
+    entry_reasons = []
+    entry_confirmed = True
+    if technical_strength < 74:
+        entry_confirmed = False
+        entry_reasons.append("fuerza tÃ©cnica inferior a 74/100")
+    if len(support) < 6:
+        entry_confirmed = False
+        entry_reasons.append("pocas familias independientes apoyan la direcciÃ³n")
+    if disagreeing > 3:
+        entry_confirmed = False
+        entry_reasons.append("demasiadas familias contradicen la direcciÃ³n")
+    if comparison["gap"] < 14:
+        entry_confirmed = False
+        entry_reasons.append("CALL y PUT estÃ¡n demasiado parejos")
+    if quotex_price is not None and not entry_validation["valid"]:
+        entry_confirmed = False
+        entry_reasons.append("el precio de Quotex no pasÃ³ la validaciÃ³n")
+    if not entry_reasons:
+        entry_reasons.append("confluencia suficiente segÃºn los filtros tÃ©cnicos")
     return {
         "direction":direction,"confidence":technical_strength,"quality":quality,
+        "entry_confirmed":entry_confirmed,"entry_reasons":entry_reasons,
         "regime":regime,"families":families,"weights":weights,"blocks":blocks,
         "support":support,"against":against,"active_blocks":len(active),
         "block_agree":block_agree,"block_disagree":block_disagree,
@@ -911,60 +934,44 @@ def build_signal_message(symbol,tf,result):
     direction = result["direction"]
     is_call = direction == "CALL"
     color = "ð¢" if is_call else "ð´"
+    entry = result.get("entry_confirmed", False)
+    entry_label = "â ENTRADA CON CONFIRMACIÃN" if entry else "â ï¸ DIRECCIÃN DETECTADA â ENTRADA NO CONFIRMADA"
     time_text = next_candle_time(tf).strftime("%H:%M UTC")
-    q = result["quote"]
+    config = result["configuration"]
+    support = [x.replace("_", " ").title() for x in result["support"][:3]]
+    against = [x.replace("_", " ").title() for x in result["against"][:2]]
     lines = [
-        "ââââââââââââââââââ", "ð£ SEÃAL FOREX â REANÃLISIS DINÃMICO", "ââââââââââââââââââ", "",
-        f"ð Par: {symbol}", f"â Temporalidad: {tf}",
-        f"ð DIRECCIÃN: {color} {direction} ({'SUBE' if is_call else 'BAJA'})",
-        f"â° PrÃ³xima vela: {time_text}", f"â ExpiraciÃ³n orientativa: {TIMEFRAMES[tf]['minutes']} minuto(s)", "",
-        f"ð¯ Fuerza de confluencia tÃ©cnica: {result['confidence']:.0f}/100",
-        f"ð Calidad: {result['quality']}",
-        f"ð§® ComparaciÃ³n independiente: CALL {result['comparison']['call_score']:.1f}/100 | PUT {result['comparison']['put_score']:.1f}/100",
-        f"âï¸ Diferencia entre direcciones: {result['comparison']['gap']:.1f} puntos",
-        f"ð§  Bloques tÃ©cnicos: {len(result['blocks'])}",
-        f"ð¤ Bloques activos a favor: {result['block_agree']}",
-        f"âï¸ Familias a favor: {len(result['support'])}/{len(result['families'])}",
-        f"ð Contexto: {result['regime']}",
+        "ð£ SEÃAL FOREX",
+        f"ð {symbol}  |  â± {tf}",
+        "",
+        f"{color} {direction} â {'SUBE' if is_call else 'BAJA'}",
+        entry_label,
+        "",
+        f"ð¯ Fuerza tÃ©cnica: {result['confidence']:.0f}/100",
+        f"ð Mercado: {config['regime']} | Volatilidad: {config['volatility_state']}",
+        f"ð PrÃ³xima vela: {time_text}",
+        f"â Tiempo orientativo: {TIMEFRAMES[tf]['minutes']} minuto(s)",
+        "",
+        "ð Â¿Por quÃ©?",
+        "A favor: " + (", ".join(support) if support else "pocas confirmaciones"),
+        "En contra: " + (", ".join(against) if against else "sin contradicciones fuertes"),
+        "",
+        "âï¸ Indicadores ajustados para este anÃ¡lisis:",
+        f"EMA {config['ema_fast']}/{config['ema_slow']} Â· RSI {config['rsi_period']} Â· MACD {config['macd_fast']}/{config['macd_slow']}/{config['macd_signal']} Â· ADX {config['adx_period']}",
     ]
-    if q["quotex"] is not None:
-        lines += ["",f"ð± Precio Quotex introducido: {api_price_format(symbol,q['quotex'])}"]
-    if q["twelve"] is not None:
-        lines += [f"ð± Precio puntual Twelve Data: {api_price_format(symbol,q['twelve'])}"]
-    lines += [f"ð Precio usado como referencia: {api_price_format(symbol,result['analysis_price'])}",
-              f"ð Diferencia entre fuentes: {q['pips']:.1f} pips" if q['pips'] is not None else "ð Diferencia entre fuentes: no disponible"]
-    if q.get("warning"): lines.append("â ï¸ "+q["warning"])
-    validation = result["entry_validation"]
-    lines += ["", "ð¡ï¸ VALIDACIÃN DEL PRECIO DE ENTRADA",
-              f"â¢ Estado: {'VALIDACIÃN CORRECTA' if validation['valid'] else 'PRECIO NO VALIDADO'}",
-              f"â¢ Distancia a Ãºltima vela: {validation['atr_distance']:.2f} ATR" if validation['atr_distance'] is not None else "â¢ Distancia a Ãºltima vela: no disponible",
-              f"â¢ DiagnÃ³stico: {validation['warning']}"]
-    lines += ["", "ð§® REANÃLISIS DEL PRECIO", f"â¢ Influencia de ubicaciÃ³n del precio: {result['anchor_score']:+.2f}",
-              f"â¢ Captura visual incorporada: {'SÃ­' if result['chart_used'] else 'No'}"]
-    if result["screenshot_price"] is not None:
-        lines.append(f"â¢ Precio leÃ­do en captura: {api_price_format(symbol,result['screenshot_price'])}")
-    if result["screenshot_price_diff_pips"] is not None:
-        lines.append(f"â¢ Diferencia captura/precio escrito: {result['screenshot_price_diff_pips']:.1f} pips")
-    if result["chart_used"]: lines.append(f"â¢ Sesgo visual secundario: {result['chart_bias']:+.2f}")
-    lines.append(f"â¢ Nota visual: {result['chart_note']}")
-    lines += ["", "ð§  FAMILIAS A FAVOR", ", ".join(result['support'][:8]) if result['support'] else "La direcciÃ³n se eligiÃ³ por comparaciÃ³n, con pocas familias a favor."]
-    lines += ["", "â ï¸ FAMILIAS EN CONTRA", ", ".join(result['against'][:8]) if result['against'] else "Sin contradicciones fuertes detectadas."]
-    adv=result["advanced"]
-    lines += ["", "ð¬ BLOQUES ADICIONALES", f"â¢ Perfil de precio: POC {api_price_format(symbol,adv['poc'])} ({adv['profile_label']})",
-              f"â¢ PresiÃ³n de velas (proxy): {adv['pressure_proxy']:+.2f} â no es order flow real",
-              f"â¢ Estructura de swings: {adv['swing_score']:+.2f}", f"â¢ Volatilidad ATR relativa: {adv['atr_ratio']:.2f}x",
-              f"â¢ SesiÃ³n aproximada: {adv['session']}", f"â¢ RSI: {result['rsi']:.1f} | ADX: {result['adx']:.1f}"]
-    fast=result["fast_activity"]
-    lines += ["", "â¡ ACTIVIDAD RÃPIDA Y DETECCIÃN DE TRAMPAS",
-      f"â¢ Velocidad 1/3/5 velas: {fast['move_1_atr']:+.2f} / {fast['move_3_atr']:+.2f} / {fast['move_5_atr']:+.2f} ATR",
-      f"â¢ ExpansiÃ³n del rango: {fast['range_expansion']:.2f}x | actividad relativa: {fast['activity_level']:.2f}",
-      f"â¢ Falsa ruptura alcista: {'DETECTADA' if fast['false_break_up'] or fast['recent_false_up'] else 'No detectada'}",
-      f"â¢ Falsa ruptura bajista: {'DETECTADA' if fast['false_break_down'] or fast['recent_false_down'] else 'No detectada'}",
-      f"â¢ Ruptura alcista confirmada por cierre/cuerpo: {'SÃ­' if fast['confirmed_break_up'] else 'No'}",
-      f"â¢ Ruptura bajista confirmada por cierre/cuerpo: {'SÃ­' if fast['confirmed_break_down'] else 'No'}",
-      f"â¢ Agotamiento/mecha superior: {'SÃ­' if fast['exhaustion_top'] else 'No'} | inferior: {'SÃ­' if fast['exhaustion_bottom'] else 'No'}",
-      f"â¢ Seguimiento fallido tras ruptura: {'SÃ­' if fast['failed_followthrough_up'] or fast['failed_followthrough_down'] else 'No'}"]
-    lines += ["", "La direcciÃ³n CALL/PUT representa el lado dominante del anÃ¡lisis. Si el precio no estÃ¡ validado, no significa que la entrada actual sea buena. La fuerza mostrada mide confluencia tÃ©cnica, no probabilidad de ganar. Forex spot no ofrece volumen centralizado; los proxies no son datos reales de order flow. Twelve Data y Quotex pueden tener spreads y cotizaciones distintos."
+    q = result["quote"]
+    if q.get("quotex") is not None:
+        lines.append(f"ð± Precio Quotex: {api_price_format(symbol, q['quotex'])}")
+    if q.get("twelve") is not None:
+        lines.append(f"ð± Precio de referencia: {api_price_format(symbol, q['twelve'])}")
+    if q.get("warning"):
+        lines.append("â ï¸ " + q["warning"])
+    if not entry:
+        lines.append("")
+        lines.append("Motivo: " + "; ".join(result.get("entry_reasons", [])) + ".")
+    lines += [
+        "",
+        "La fuerza tÃ©cnica no es una probabilidad de ganar. CALL/PUT indica la direcciÃ³n dominante; la confirmaciÃ³n es un filtro separado."
     ]
     return "\n".join(lines)
 
@@ -1095,10 +1102,8 @@ async def run_analysis_and_send(message,symbol,tf,quotex_price=None,chart_contex
         if tf not in frames_result:
             raise RuntimeError(f"No hay velas suficientes para {tf}.")
         result = analyze_market(frames_result,tf,symbol,quotex_price,live_price,chart_context)
+        # Telegram recibe un resumen claro. La auditorÃ­a extensa ya no se envÃ­a automÃ¡ticamente.
         await message.reply_text(build_signal_message(symbol,tf,result))
-        for report_text in (build_configuration_message(symbol, tf, result), build_block_audit(result)):
-            for part in split_telegram_text(report_text):
-                await message.reply_text(part)
     except Exception as exc:
         logger.exception("Error analizando %s %s",symbol,tf)
         await message.reply_text(f"â ï¸ No se pudo completar el anÃ¡lisis; no se inventarÃ¡ una entrada.\n{str(exc)[:250]}")
