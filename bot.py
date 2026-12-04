@@ -194,7 +194,7 @@ def adx_calc(df, period=14):
     dx = 100*(pdi-mdi).abs()/(pdi+mdi).replace(0, np.nan)
     return pdi.fillna(0), mdi.fillna(0), dx.ewm(alpha=1/period, adjust=False, min_periods=period).mean().fillna(0)
 
-def indicators(df):
+def indicators(df, config=None):
     d = df.copy()
     c, h, l = d.close, d.high, d.low
     for n in [5, 9, 12, 20, 21, 26, 50, 100, 200]:
@@ -237,7 +237,75 @@ def indicators(df):
     d["obv"] = (np.sign(c.diff()).fillna(0)*d.volume.fillna(0)).cumsum() if "volume" in d else np.nan
     d["vwap_proxy"] = ((tp*d.volume).rolling(20).sum()/d.volume.rolling(20).sum().replace(0, np.nan)
                        if "volume" in d else np.nan)
+    # Indicadores adaptativos: parÃ¡metros elegidos por temporalidad y rÃ©gimen actual.
+    if config:
+        ef, es = config["ema_fast"], config["ema_slow"]
+        rp, ap = config["rsi_period"], config["atr_period"]
+        mf, ms, mg = config["macd_fast"], config["macd_slow"], config["macd_signal"]
+        bp, bstd = config["bb_period"], config["bb_deviations"]
+        dp, xp = config["donchian_period"], config["adx_period"]
+        d["adaptive_ema_fast"] = c.ewm(span=ef, adjust=False).mean()
+        d["adaptive_ema_slow"] = c.ewm(span=es, adjust=False).mean()
+        d["adaptive_rsi"] = rsi(c, rp)
+        d["adaptive_atr"] = atr(d, ap)
+        amf, ams = c.ewm(span=mf, adjust=False).mean(), c.ewm(span=ms, adjust=False).mean()
+        d["adaptive_macd"] = amf-ams
+        d["adaptive_macd_signal"] = d.adaptive_macd.ewm(span=mg, adjust=False).mean()
+        d["adaptive_macd_hist"] = d.adaptive_macd-d.adaptive_macd_signal
+        amid, asd = c.rolling(bp).mean(), c.rolling(bp).std(ddof=0)
+        d["adaptive_bb_mid"] = amid
+        d["adaptive_bb_up"] = amid+bstd*asd
+        d["adaptive_bb_low"] = amid-bstd*asd
+        d["adaptive_don_hi"] = h.rolling(dp).max().shift(1)
+        d["adaptive_don_low"] = l.rolling(dp).min().shift(1)
+        apdi, amdi, aadx = adx_calc(d, xp)
+        d["adaptive_pdi"], d["adaptive_mdi"], d["adaptive_adx"] = apdi, amdi, aadx
     return d.replace([np.inf, -np.inf], np.nan)
+
+
+# ============================== ADAPTIVE INDICATOR CONFIGURATION ==============================
+def select_indicator_configuration(raw_df, symbol, tf):
+    """Selects a transparent rule-based profile; it is not a trained optimizer."""
+    base = indicators(raw_df)
+    r = base.iloc[-1]
+    regime = market_regime(r)
+    atr_series = base.atr.dropna().tail(80)
+    atr_median = float(atr_series.median()) if len(atr_series) else max(safe_float(r.atr), 1e-12)
+    atr_ratio = safe_float(r.atr) / max(atr_median, 1e-12)
+    if tf == "M1":
+        profile = {"ema_fast":5,"ema_slow":18,"rsi_period":7,"macd_fast":8,"macd_slow":21,"macd_signal":5,
+                   "bb_period":18,"bb_deviations":1.8,"atr_period":10,"adx_period":10,"donchian_period":12}
+    elif tf == "M5":
+        profile = {"ema_fast":8,"ema_slow":21,"rsi_period":9,"macd_fast":10,"macd_slow":24,"macd_signal":7,
+                   "bb_period":20,"bb_deviations":2.0,"atr_period":14,"adx_period":14,"donchian_period":20}
+    else:  # M10
+        profile = {"ema_fast":9,"ema_slow":26,"rsi_period":14,"macd_fast":12,"macd_slow":26,"macd_signal":9,
+                   "bb_period":22,"bb_deviations":2.0,"atr_period":14,"adx_period":14,"donchian_period":24}
+    if regime in ("RANGO", "LATERAL"):
+        profile.update({"ema_fast":max(5, profile["ema_fast"]-1), "ema_slow":max(profile["ema_slow"], 30),
+                        "rsi_period":max(9, profile["rsi_period"]), "bb_period":22,
+                        "bb_deviations":2.0, "donchian_period":max(20, profile["donchian_period"])})
+    elif regime.startswith("TENDENCIA"):
+        profile.update({"ema_fast":max(8, profile["ema_fast"]), "ema_slow":max(21, profile["ema_slow"]),
+                        "macd_fast":12 if tf != "M1" else 8, "macd_slow":26 if tf != "M1" else 21,
+                        "macd_signal":9 if tf != "M1" else 5})
+    if atr_ratio >= 1.25:
+        profile["bb_deviations"] = 2.2
+        profile["atr_period"] = max(14, profile["atr_period"])
+    elif atr_ratio <= .80:
+        profile["bb_deviations"] = 1.8
+    if symbol.endswith("/JPY"):
+        # JPY cotiza con otra escala; se conserva la estructura de perÃ­odos y se evita
+        # cualquier ajuste de precio fijo dependiente de pips.
+        profile["donchian_period"] = max(profile["donchian_period"], 14)
+    profile["rsi_oversold"] = 25 if regime.startswith("TENDENCIA") else 30
+    profile["rsi_overbought"] = 75 if regime.startswith("TENDENCIA") else 70
+    profile["regime"] = regime
+    profile["atr_ratio"] = float(atr_ratio)
+    profile["volatility_state"] = "ALTA" if atr_ratio >= 1.25 else "BAJA" if atr_ratio <= .80 else "NORMAL"
+    profile["selection_reason"] = f"Perfil {tf}; rÃ©gimen {regime}; volatilidad relativa {atr_ratio:.2f}x; par {symbol}."
+    return profile
+
 
 
 # ============================== CANDLE / STRUCTURE ==============================
@@ -478,7 +546,7 @@ async def analyze_chart_screenshot(image_bytes, mime_type, symbol, tf):
 # ============================== STRATEGY BLOCKS ==============================
 # Cada bloque devuelve -1 (bajista), 0 (neutral) o +1 (alcista).
 # Se agrupan por familias para no contar varias veces la misma informaciÃ³n correlacionada.
-def build_strategy_blocks(d, cndl, st, advanced=None):
+def build_strategy_blocks(d, cndl, st, advanced=None, config=None):
     r, p = d.iloc[-1], d.iloc[-2]
     advanced = advanced or advanced_market_context(d)
     fast = short_term_activity_context(d)
@@ -575,6 +643,15 @@ def build_strategy_blocks(d, cndl, st, advanced=None):
     put("Trampa de mecha inferior", 1 if fast["exhaustion_bottom"] else 0)
     put("Ruptura confirmada alcista", 1 if fast["confirmed_break_up"] else 0)
     put("Ruptura confirmada bajista", -1 if fast["confirmed_break_down"] else 0)
+    if config:
+        put("EMA adaptativa rÃ¡pida/lenta", r.adaptive_ema_fast-r.adaptive_ema_slow)
+        put("RSI adaptativo", r.adaptive_rsi-50)
+        put("RSI adaptativo extremo", 1 if r.adaptive_rsi<config["rsi_oversold"] else -1 if r.adaptive_rsi>config["rsi_overbought"] else 0)
+        put("MACD adaptativo", r.adaptive_macd_hist)
+        put("ADX/DI adaptativo", (r.adaptive_pdi-r.adaptive_mdi) if r.adaptive_adx>=15 else 0)
+        put("Bandas adaptativas", 1 if r.close>r.adaptive_bb_up else -1 if r.close<r.adaptive_bb_low else 0)
+        put("Canal adaptativo", 1 if r.close>r.adaptive_don_hi else -1 if r.close<r.adaptive_don_low else 0)
+        put("ATR adaptativo", np.sign(r.close-r.open) if r.adaptive_atr>d.adaptive_atr.tail(30).median() else 0)
     return s
 
 FAMILY_MAP = {
@@ -593,6 +670,7 @@ FAMILY_MAP = {
     "actividad_corto_plazo": ["Velocidad 1-3-5 velas", "Racha impulsiva corta", "ExpansiÃ³n intrabar"],
     "trampas_falsas": ["Falsa ruptura alcista", "Falsa ruptura bajista", "Ruptura sin seguimiento alcista", "Ruptura sin seguimiento bajista", "Trampa de mecha superior", "Trampa de mecha inferior"],
     "confirmacion_ruptura": ["Ruptura confirmada alcista", "Ruptura confirmada bajista"],
+    "configuracion_adaptativa": ["EMA adaptativa rÃ¡pida/lenta", "RSI adaptativo", "RSI adaptativo extremo", "MACD adaptativo", "ADX/DI adaptativo", "Bandas adaptativas", "Canal adaptativo", "ATR adaptativo"],
 }
 
 def family_scores(blocks):
@@ -671,7 +749,8 @@ def validate_quotex_entry(df, quotex_price, live_price, symbol, tf):
 
 
 def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart_context=None):
-    d = indicators(frames[tf])
+    configuration = select_indicator_configuration(frames[tf], symbol, tf)
+    d = indicators(frames[tf], configuration)
     r = d.iloc[-1]
     must = [r.close,r.ema20,r.ema50,r.rsi14,r.atr,r.macd_hist,r.adx,r.stochk,r.bbup,r.donhi]
     if any(pd.isna(x) for x in must):
@@ -679,16 +758,16 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
     cndl, st = candle_data(d), structure_data(d)
     advanced = advanced_market_context(d)
     fast = short_term_activity_context(d)
-    blocks = build_strategy_blocks(d,cndl,st,advanced)
+    blocks = build_strategy_blocks(d,cndl,st,advanced,configuration)
     families = family_scores(blocks)
     families["temporalidades"] = mtf_score(frames)
-    regime = market_regime(r)
+    regime = configuration["regime"]
     weights = {
         "tendencia":.14,"impulso":.12,"ruptura":.10,"reversion":.08,
         "price_action":.10,"estructura":.12,"flujo":.05,"temporalidades":.10,
         "perfil":.05,"presion_velas":.04,"estructura_avanzada":.07,
         "volatilidad":.06,"sesion":.02,"actividad_corto_plazo":.08,
-        "trampas_falsas":.08,"confirmacion_ruptura":.06,
+        "trampas_falsas":.08,"confirmacion_ruptura":.06,"configuracion_adaptativa":.07,
     }
     if regime.startswith("TENDENCIA"):
         weights["tendencia"] += .025; weights["ruptura"] += .015; weights["confirmacion_ruptura"] += .025; weights["reversion"] -= .035
@@ -787,7 +866,12 @@ def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart
         "anchor_score":anchor,"chart_bias":chart_bias,"chart_used":chart_used,
         "chart_note":chart_note,"screenshot_price":screenshot_price,
         "screenshot_price_diff_pips":screenshot_price_diff_pips,
-        "advanced":advanced,"structure":st,"fast_activity":fast,
+        "advanced":advanced,"structure":st,"fast_activity":fast,"configuration":configuration,
+        "adaptive_readings": {"ema_fast":float(r.adaptive_ema_fast),"ema_slow":float(r.adaptive_ema_slow),
+          "rsi":float(r.adaptive_rsi),"macd_hist":float(r.adaptive_macd_hist),"adx":float(r.adaptive_adx),
+          "pdi":float(r.adaptive_pdi),"mdi":float(r.adaptive_mdi),"bb_upper":float(r.adaptive_bb_up),
+          "bb_lower":float(r.adaptive_bb_low),"donchian_high":float(r.adaptive_don_hi),"donchian_low":float(r.adaptive_don_low),
+          "atr":float(r.adaptive_atr)},
         "rsi":float(r.rsi14),"adx":float(r.adx),"candle":cndl,
     }
 
@@ -885,6 +969,118 @@ def build_signal_message(symbol,tf,result):
     return "\n".join(lines)
 
 
+def build_configuration_message(symbol, tf, result):
+    c = result["configuration"]
+    a = result["adaptive_readings"]
+    return "\n".join([
+        "âï¸ CONFIGURACIÃN DINÃMICA DE INDICADORES",
+        f"Par: {symbol} | Temporalidad: {tf}",
+        f"Perfil: {c['regime']} | Volatilidad: {c['volatility_state']} ({c['atr_ratio']:.2f}x)",
+        f"EMA rÃ¡pida/lenta: {c['ema_fast']}/{c['ema_slow']} | lecturas: {a['ema_fast']:.6f}/{a['ema_slow']:.6f}",
+        f"RSI: perÃ­odo {c['rsi_period']} | lectura {a['rsi']:.1f} | sobreventa {c['rsi_oversold']} / sobrecompra {c['rsi_overbought']}",
+        f"MACD: {c['macd_fast']}/{c['macd_slow']}/{c['macd_signal']} | histograma {a['macd_hist']:+.6f}",
+        f"Bandas Bollinger: {c['bb_period']} perÃ­odos, {c['bb_deviations']:.1f} desviaciones | superior {a['bb_upper']:.6f}, inferior {a['bb_lower']:.6f}",
+        f"ATR: perÃ­odo {c['atr_period']} | lectura {a['atr']:.6f}",
+        f"ADX/DI: perÃ­odo {c['adx_period']} | ADX {a['adx']:.1f}, +DI {a['pdi']:.1f}, -DI {a['mdi']:.1f}",
+        f"Donchian: {c['donchian_period']} perÃ­odos | techo {a['donchian_high']:.6f}, suelo {a['donchian_low']:.6f}",
+        "Indicadores fijos complementarios: EMA 5/9/12/20/21/26/50/100/200; SMA 20/50/100/200; RSI 7/9/14/21; MACD 12/26/9; Bollinger 20 y 2 desviaciones; ATR 14; ADX/DI 14; EstocÃ¡stico 14/3; CCI 20; Williams %R 14; ROC 5/10; Momentum 10; Donchian 20; Keltner EMA20 Â± 2 ATR; Z-score 30; regresiÃ³n 20; Ichimoku 9/26/52; VWAP/OBV solo si el proveedor entrega volumen.",
+        "Bloques de contexto: patrones de velas, BOS, barridos de liquidez aproximados, mÃ¡ximos/mÃ­nimos iguales, FVG aproximado, oferta/demanda aproximada, premium/discount, Fibonacci, perfil POC proxy, presiÃ³n de vela proxy, swings HH-HL/LH-LL, ruptura/retest, sesiones, velocidad 1/3/5 velas, expansiÃ³n, trampas y seguimiento de ruptura.",
+        "Motivo de selecciÃ³n: " + c["selection_reason"],
+        "Nota: configuraciÃ³n adaptativa por reglas transparentes; no es optimizaciÃ³n entrenada ni garantiza rentabilidad. Los parÃ¡metros se deben validar con backtesting fuera de muestra."
+    ])
+
+
+
+BLOCK_DESCRIPTIONS = {
+    "EMA 9/20":"compara medias rÃ¡pidas para detectar direcciÃ³n corta.", "EMA 20/50":"mide la tendencia intermedia.",
+    "EMA 50/200":"identifica sesgo tendencial amplio.", "SMA 20/50":"contrasta medias simples de corto y medio plazo.",
+    "SMA 50/200":"contrasta la estructura de tendencia mÃ¡s amplia.", "MACD cruce":"comprueba cruce entre lÃ­nea MACD y seÃ±al.",
+    "MACD histograma":"mide aceleraciÃ³n o pÃ©rdida de impulso MACD.", "ADX + DI":"filtra fuerza de tendencia y direcciÃ³n +DI/-DI.",
+    "Ichimoku nube":"compara precio con la nube de equilibrio Ichimoku.", "Heikin Ashi":"suaviza el sesgo de las velas.",
+    "RSI 7":"mide impulso muy corto.", "RSI 9":"mide impulso corto.", "RSI 14":"mide impulso estÃ¡ndar.",
+    "RSI 21":"mide impulso mÃ¡s lento.", "EstocÃ¡stico":"compara cierre con el rango reciente y su seÃ±al.",
+    "CCI":"detecta desviaciÃ³n del precio respecto a su media.", "Williams %R":"ubica el cierre dentro del rango reciente.",
+    "ROC 5/10":"compara cambio porcentual a 5 y 10 velas.", "Momentum 10":"mide desplazamiento neto de 10 velas.",
+    "Donchian breakout":"detecta cierre fuera del canal previo.", "Bollinger breakout":"detecta salida de las bandas Bollinger.",
+    "Keltner breakout":"detecta salida del canal Keltner ajustado por ATR.", "BB squeeze":"busca compresiÃ³n de bandas y posible expansiÃ³n.",
+    "ATR expansiÃ³n":"compara volatilidad actual con su historial reciente.", "RegresiÃ³n pendiente":"estima pendiente lineal del precio.",
+    "Eficiencia direccional":"distingue desplazamiento direccional de movimiento errÃ¡tico.",
+    "Bollinger reentrada":"detecta regreso al interior tras cierre fuera de banda.",
+    "RSI extremo":"marca zonas RSI de sobreventa o sobrecompra.", "Z-score":"mide distancia estadÃ­stica del precio respecto a su media.",
+    "Stoch extremo":"busca giro del estocÃ¡stico en zonas extremas.", "CCI extremo":"busca extremos del CCI.",
+    "Williams extremo":"busca extremos de Williams %R.", "Envolvente":"detecta patrÃ³n envolvente alcista o bajista.",
+    "Pin bar":"detecta rechazo de precio mediante mecha larga.", "Marubozu":"detecta vela de cuerpo amplio y mechas pequeÃ±as.",
+    "Tres velas":"comprueba tres cierres consecutivos en la misma direcciÃ³n.",
+    "Rechazo de nivel":"detecta barrido y recuperaciÃ³n/rechazo de mÃ¡ximo o mÃ­nimo previo.",
+    "BOS estructura":"detecta ruptura de estructura por cierre.", "FVG":"marca desequilibrio aproximado entre velas.",
+    "Oferta/demanda":"busca proximidad a extremos recientes con reacciÃ³n de vela.",
+    "Premium/discount":"ubica el precio por encima o debajo del punto medio del rango.",
+    "Volumen/OBV":"usa OBV solo si el proveedor entrega volumen utilizable.",
+    "VWAP proveedor":"compara precio con VWAP calculado usando volumen informado.",
+    "Cruce EMA pullback":"busca retroceso y recuperaciÃ³n de EMA en direcciÃ³n de tendencia.",
+    "Divergencia RSI simple":"compara direcciÃ³n reciente del precio y RSI para divergencia bÃ¡sica.",
+    "Perfil POC":"compara precio con nodo de mayor concentraciÃ³n; proxy si no hay volumen real.",
+    "Zona de valor":"comprueba si precio sale del Ã¡rea de valor aproximada.",
+    "PresiÃ³n de vela proxy":"estima presiÃ³n compradora/vendedora con cuerpo y rango de velas.",
+    "Estructura HH-HL/LH-LL":"evalÃºa secuencia de mÃ¡ximos y mÃ­nimos oscilantes.",
+    "Retroceso Fibonacci":"ubica precio respecto a zona media y nivel 61.8% del rango reciente.",
+    "Ruptura y retesteo":"busca ruptura previa y prueba de su nivel.",
+    "ExpansiÃ³n de volatilidad":"compara ATR actual con mediana reciente.",
+    "Impulso de sesiÃ³n":"resume direcciÃ³n media de velas recientes en sesiÃ³n UTC aproximada.",
+    "Velocidad 1-3-5 velas":"compara desplazamiento a 1, 3 y 5 velas normalizado por ATR.",
+    "Racha impulsiva corta":"detecta tres cierres consecutivos con desplazamiento suficiente.",
+    "ExpansiÃ³n intrabar":"detecta rango de vela expandido y cuerpo direccional.",
+    "Falsa ruptura alcista":"busca barrido sobre resistencia con cierre de vuelta debajo.",
+    "Falsa ruptura bajista":"busca barrido bajo soporte con cierre de vuelta encima.",
+    "Ruptura sin seguimiento alcista":"detecta pÃ©rdida rÃ¡pida del nivel tras ruptura alcista.",
+    "Ruptura sin seguimiento bajista":"detecta recuperaciÃ³n rÃ¡pida del nivel tras ruptura bajista.",
+    "Trampa de mecha superior":"detecta rechazo vendedor por mecha superior dominante.",
+    "Trampa de mecha inferior":"detecta rechazo comprador por mecha inferior dominante.",
+    "Ruptura confirmada alcista":"exige cierre sobre rango, margen ATR y cuerpo comprador amplio.",
+    "Ruptura confirmada bajista":"exige cierre bajo rango, margen ATR y cuerpo vendedor amplio.",
+    "EMA adaptativa rÃ¡pida/lenta":"compara EMA seleccionadas para par, temporalidad y rÃ©gimen.",
+    "RSI adaptativo":"mide impulso usando el perÃ­odo elegido dinÃ¡micamente.",
+    "RSI adaptativo extremo":"aplica umbrales de sobrecompra/sobreventa segÃºn rÃ©gimen.",
+    "MACD adaptativo":"mide impulso con perÃ­odos MACD seleccionados dinÃ¡micamente.",
+    "ADX/DI adaptativo":"mide fuerza y direcciÃ³n con perÃ­odo ADX adaptado.",
+    "Bandas adaptativas":"detecta expansiÃ³n fuera de Bollinger con perÃ­odo/desviaciÃ³n adaptados.",
+    "Canal adaptativo":"detecta ruptura del canal Donchian con ventana adaptada.",
+    "ATR adaptativo":"mide rango verdadero con perÃ­odo adaptado a temporalidad/volatilidad."
+}
+
+
+def build_block_audit(result):
+    side = result["direction"]
+    lines = ["ð§¾ AUDITORÃA DE TODOS LOS BLOQUES", f"DirecciÃ³n comparada: {side} ({'SUBE' if side=='CALL' else 'BAJA'})", "Cada bloque muestra su voto tÃ©cnico actual; NEUTRO significa que no detectÃ³ una condiciÃ³n clara."]
+    for family, names in FAMILY_MAP.items():
+        lines.append(f"\nã{family.upper()}ã")
+        for name in names:
+            value = safe_float(result["blocks"].get(name, 0))
+            if value == 0:
+                state = "NEUTRO"
+            elif value > 0:
+                state = "A FAVOR CALL / SUBE" if side == "CALL" else "EN CONTRA DE PUT"
+            else:
+                state = "A FAVOR PUT / BAJA" if side == "PUT" else "EN CONTRA DE CALL"
+            description = BLOCK_DESCRIPTIONS.get(name, "evalÃºa una condiciÃ³n tÃ©cnica del mercado.")
+            lines.append(f"â¢ {name}: {description} Resultado: {state}.")
+    return "\n".join(lines)
+
+
+def split_telegram_text(text, limit=3800):
+    chunks, current = [], ""
+    for line in text.splitlines():
+        candidate = (current + "\n" + line).strip() if current else line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 async def run_analysis_and_send(message,symbol,tf,quotex_price=None,chart_context=None):
     status = await message.reply_text(f"â³ Analizando {symbol} {tf}: bloques tÃ©cnicos ampliados, precio Quotex y temporalidades...")
     try:
@@ -900,6 +1096,9 @@ async def run_analysis_and_send(message,symbol,tf,quotex_price=None,chart_contex
             raise RuntimeError(f"No hay velas suficientes para {tf}.")
         result = analyze_market(frames_result,tf,symbol,quotex_price,live_price,chart_context)
         await message.reply_text(build_signal_message(symbol,tf,result))
+        for report_text in (build_configuration_message(symbol, tf, result), build_block_audit(result)):
+            for part in split_telegram_text(report_text):
+                await message.reply_text(part)
     except Exception as exc:
         logger.exception("Error analizando %s %s",symbol,tf)
         await message.reply_text(f"â ï¸ No se pudo completar el anÃ¡lisis; no se inventarÃ¡ una entrada.\n{str(exc)[:250]}")
