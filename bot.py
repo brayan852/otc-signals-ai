@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 import asyncio
+import base64
+import json
 import logging
 import math
 import os
@@ -30,8 +32,9 @@ TIMEFRAMES = {
 MIN_CANDLES = 100
 MAX_CANDLES = 500
 REQUEST_TIMEOUT = 25
-MIN_ENTRY_CONFIDENCE = float(os.getenv("MIN_ENTRY_CONFIDENCE", "85"))
 MAX_QUOTEX_DIFF_PIPS = float(os.getenv("QUOTEX_MAX_PRICE_DIFF_PIPS", "2.0"))
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 PAIR_CACHE, PAIR_CACHE_TIME = [], 0
 USER_STATE, USER_LOCKS = {}, {}
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -267,11 +270,140 @@ def structure_data(df):
     }
 
 
+# ============================== ADVANCED CONTEXT BLOCKS ==============================
+def advanced_market_context(df):
+    """Features derived only from OHLC/provider fields; proxies are labelled honestly."""
+    d = df.tail(120).copy()
+    r = d.iloc[-1]
+    atrv = max(safe_float(r.atr), 1e-12)
+    typical = (d.high + d.low + d.close) / 3.0
+    lo, hi = float(d.low.min()), float(d.high.max())
+    if hi <= lo:
+        poc = float(r.close)
+        value_low = value_high = poc
+        profile_label = "distribuciÃ³n de velas (TPO/proxy; no volumen real)"
+    else:
+        weights = None
+        profile_label = "distribuciÃ³n de velas (TPO/proxy; no volumen real)"
+        if "volume" in d.columns and d.volume.notna().sum() > 20 and (d.volume.fillna(0) > 0).sum() > 20:
+            weights = d.volume.fillna(0).to_numpy(dtype=float)
+            profile_label = "perfil ponderado por volumen informado por el proveedor"
+        hist, edges = np.histogram(typical.to_numpy(dtype=float), bins=24, range=(lo, hi), weights=weights)
+        centers = (edges[:-1] + edges[1:]) / 2
+        poc = float(centers[int(np.argmax(hist))]) if len(hist) and np.max(hist) > 0 else float(r.close)
+        order = np.argsort(hist)[::-1]
+        total = float(hist.sum())
+        chosen = []
+        acc = 0.0
+        for idx in order:
+            chosen.append(int(idx)); acc += float(hist[idx])
+            if total <= 0 or acc >= total * .70:
+                break
+        value_low = float(edges[min(chosen)]) if chosen else poc
+        value_high = float(edges[max(chosen)+1]) if chosen else poc
+    # Candle-pressure proxy is not exchange order flow or bid/ask delta.
+    ranges = (d.high - d.low).replace(0, np.nan)
+    pressure = (((d.close - d.open) / ranges).replace([np.inf, -np.inf], np.nan).fillna(0).tail(8)).mean()
+    # Swing sequence: compare two recent 5-bar pivot windows.
+    recent = d.tail(50)
+    highs = recent.high.to_numpy(dtype=float)
+    lows = recent.low.to_numpy(dtype=float)
+    piv_hi = [i for i in range(2, len(highs)-2) if highs[i] >= max(highs[i-2:i+3])]
+    piv_lo = [i for i in range(2, len(lows)-2) if lows[i] <= min(lows[i-2:i+3])]
+    swing_score = 0.0
+    if len(piv_hi) >= 2 and len(piv_lo) >= 2:
+        hh = highs[piv_hi[-1]] > highs[piv_hi[-2]]
+        hl = lows[piv_lo[-1]] > lows[piv_lo[-2]]
+        lh = highs[piv_hi[-1]] < highs[piv_hi[-2]]
+        ll = lows[piv_lo[-1]] < lows[piv_lo[-2]]
+        swing_score = 1.0 if hh and hl else -1.0 if lh and ll else .35 if hh or hl else -.35 if lh or ll else 0.0
+    # Fib position in recent range is contextual, not a standalone reversal signal.
+    swing_high, swing_low = float(recent.high.max()), float(recent.low.min())
+    mid = (swing_high + swing_low) / 2.0
+    fib618 = swing_high - (swing_high - swing_low) * .618
+    fib_score = 1.0 if r.close > mid and r.close > fib618 else -1.0 if r.close < mid and r.close < fib618 else 0.0
+    atr_series = d.atr.dropna()
+    atr_median = float(atr_series.tail(50).median()) if len(atr_series) else atrv
+    atr_ratio = atrv / max(atr_median, 1e-12)
+    volatility_score = float(np.sign(r.close-r.open)) if atr_ratio >= 1.15 else 0.0
+    # Session labels are approximate UTC windows; daylight-saving shifts can move them.
+    hour = int(d.index[-1].hour) if hasattr(d.index[-1], "hour") else utc_now().hour
+    sessions = []
+    if 0 <= hour < 8: sessions.append("Asia")
+    if 7 <= hour < 16: sessions.append("Londres")
+    if 12 <= hour < 21: sessions.append("Nueva York")
+    session_name = " + ".join(sessions) if sessions else "TransiciÃ³n / baja actividad"
+    session_score = float(np.sign((d.close.tail(8)-d.open.tail(8)).mean()))
+    # Breakout retest proxy: recent close has crossed a prior range and retested its edge.
+    prior_hi = float(d.high.iloc[-21:-2].max())
+    prior_lo = float(d.low.iloc[-21:-2].min())
+    breakout_retest = 1.0 if r.low <= prior_hi + .15*atrv and r.close > prior_hi else -1.0 if r.high >= prior_lo - .15*atrv and r.close < prior_lo else 0.0
+    return {
+        "poc": poc, "value_low": value_low, "value_high": value_high,
+        "profile_label": profile_label, "pressure_proxy": float(pressure),
+        "swing_score": swing_score, "fib_score": fib_score,
+        "atr_ratio": atr_ratio, "volatility_score": volatility_score,
+        "session": session_name, "session_score": session_score,
+        "breakout_retest": breakout_retest, "range_mid": mid,
+    }
+
+
+def quote_anchor_score(df, quote_price, advanced):
+    """Re-evaluate current Quotex price location against Twelve Data levels."""
+    if quote_price is None:
+        return 0.0
+    r = df.iloc[-1]
+    atrv = max(safe_float(r.atr), 1e-12)
+    components = [
+        np.clip((float(quote_price)-safe_float(r.ema20))/atrv, -1, 1),
+        np.clip((float(quote_price)-safe_float(r.ema50))/atrv, -1, 1),
+        np.clip((float(quote_price)-advanced["range_mid"])/atrv, -1, 1),
+        np.clip((float(quote_price)-advanced["poc"])/atrv, -1, 1),
+    ]
+    if pd.notna(r.get("vwap_proxy", np.nan)):
+        components.append(float(np.clip((float(quote_price)-safe_float(r.vwap_proxy))/atrv, -1, 1)))
+    return float(np.mean(components))
+
+
+async def analyze_chart_screenshot(image_bytes, mime_type, symbol, tf):
+    """Optional Gemini vision: extracts chart context; Twelve Data remains numerical source."""
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Falta configurar GEMINI_API_KEY en Render para analizar capturas.")
+    prompt = (
+        "Analiza esta captura de un grÃ¡fico Forex como contexto visual secundario. "
+        f"El usuario seleccionÃ³ {symbol} y {tf}. No inventes OHLC ni precios que no se lean. "
+        "Devuelve SOLO JSON vÃ¡lido con estas claves: symbol_seen (string o null), timeframe_seen "
+        "(string o null), visible_price (number o null), trend_bias (-1,0,1), candle_bias (-1,0,1), "
+        "patterns (array de strings), support (number o null), resistance (number o null), "
+        "chart_quality (0 a 1), notes (string). Si no puedes distinguir el grÃ¡fico, usa sesgos 0, "
+        "chart_quality 0 y explica por quÃ©. No afirmes que un patrÃ³n es seguro."
+    )
+    payload = {"contents":[{"parts":[{"text":prompt},{"inline_data":{"mime_type":mime_type,"data":base64.b64encode(image_bytes).decode("ascii")}}]}],
+               "generationConfig":{"temperature":0.1,"responseMimeType":"application/json"}}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    timeout = aiohttp.ClientTimeout(total=35)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, json=payload) as response:
+            data = await response.json(content_type=None)
+            if response.status != 200:
+                raise RuntimeError(f"Error de anÃ¡lisis visual (HTTP {response.status}).")
+    try:
+        raw = data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(raw)
+    except Exception as exc:
+        raise RuntimeError("El anÃ¡lisis visual no devolviÃ³ JSON vÃ¡lido.") from exc
+    for key in ("trend_bias", "candle_bias"):
+        parsed[key] = int(np.clip(safe_float(parsed.get(key), 0), -1, 1))
+    parsed["chart_quality"] = float(np.clip(safe_float(parsed.get("chart_quality"), 0), 0, 1))
+    return parsed
+
+
 # ============================== 45 STRATEGY BLOCKS ==============================
 # Cada bloque devuelve -1 (bajista), 0 (neutral) o +1 (alcista).
 # Se agrupan por familias para no contar varias veces la misma informaciÃ³n correlacionada.
-def build_strategy_blocks(d, cndl, st):
+def build_strategy_blocks(d, cndl, st, advanced=None):
     r, p = d.iloc[-1], d.iloc[-2]
+    advanced = advanced or advanced_market_context(d)
     s = {}
     def put(name, value):
         value = safe_float(value, 0.0)
@@ -327,6 +459,15 @@ def build_strategy_blocks(d, cndl, st):
     put("VWAP proveedor", r.close-r.vwap_proxy if pd.notna(r.vwap_proxy) else 0)
     put("Cruce EMA pullback", 1 if r.ema9>r.ema20 and r.low<=r.ema20 and r.close>r.ema9 else -1 if r.ema9<r.ema20 and r.high>=r.ema20 and r.close<r.ema9 else 0)
     put("Divergencia RSI simple", 1 if d.close.iloc[-1]<d.close.iloc[-6] and r.rsi14>d.rsi14.iloc[-6]+3 else -1 if d.close.iloc[-1]>d.close.iloc[-6] and r.rsi14<d.rsi14.iloc[-6]-3 else 0)
+    # Bloques ampliados: aproximaciones explÃ­citas, sin fingir datos que Forex spot no entrega.
+    put("Perfil POC", r.close-advanced["poc"])
+    put("Zona de valor", 1 if r.close>advanced["value_high"] else -1 if r.close<advanced["value_low"] else 0)
+    put("PresiÃ³n de vela proxy", advanced["pressure_proxy"])
+    put("Estructura HH-HL/LH-LL", advanced["swing_score"])
+    put("Retroceso Fibonacci", advanced["fib_score"])
+    put("Ruptura y retesteo", advanced["breakout_retest"])
+    put("ExpansiÃ³n de volatilidad", advanced["volatility_score"])
+    put("Impulso de sesiÃ³n", advanced["session_score"])
     return s
 
 FAMILY_MAP = {
@@ -337,6 +478,11 @@ FAMILY_MAP = {
     "price_action": ["Envolvente","Pin bar","Marubozu","Tres velas"],
     "estructura": ["Rechazo de nivel","BOS estructura","FVG","Oferta/demanda","Premium/discount"],
     "flujo": ["Volumen/OBV","VWAP proveedor","Cruce EMA pullback","Divergencia RSI simple"],
+    "perfil": ["Perfil POC","Zona de valor"],
+    "presion_velas": ["PresiÃ³n de vela proxy"],
+    "estructura_avanzada": ["Estructura HH-HL/LH-LL","Retroceso Fibonacci","Ruptura y retesteo"],
+    "volatilidad": ["ExpansiÃ³n de volatilidad"],
+    "sesion": ["Impulso de sesiÃ³n"],
 }
 
 def family_scores(blocks):
@@ -365,71 +511,115 @@ def market_regime(r):
         return "LATERAL"
     return "TRANSICIÃN"
 
-def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None):
+def analyze_market(frames, tf, symbol, quotex_price=None, live_price=None, chart_context=None):
     d = indicators(frames[tf])
     r = d.iloc[-1]
     must = [r.close,r.ema20,r.ema50,r.rsi14,r.atr,r.macd_hist,r.adx,r.stochk,r.bbup,r.donhi]
     if any(pd.isna(x) for x in must):
         raise RuntimeError("Indicadores incompletos; no se fabricarÃ¡ una seÃ±al.")
     cndl, st = candle_data(d), structure_data(d)
-    blocks = build_strategy_blocks(d,cndl,st)
+    advanced = advanced_market_context(d)
+    blocks = build_strategy_blocks(d,cndl,st,advanced)
     families = family_scores(blocks)
     families["temporalidades"] = mtf_score(frames)
     regime = market_regime(r)
-    weights = {"tendencia":.20,"impulso":.16,"ruptura":.12,"reversion":.10,
-               "price_action":.13,"estructura":.15,"flujo":.06,"temporalidades":.08}
+    weights = {
+        "tendencia":.14,"impulso":.12,"ruptura":.10,"reversion":.08,
+        "price_action":.10,"estructura":.12,"flujo":.05,"temporalidades":.10,
+        "perfil":.05,"presion_velas":.04,"estructura_avanzada":.07,
+        "volatilidad":.07,"sesion":.03,
+    }
     if regime.startswith("TENDENCIA"):
-        weights["tendencia"] += .05
-        weights["ruptura"] += .03
-        weights["reversion"] -= .04
+        weights["tendencia"] += .035; weights["ruptura"] += .025; weights["reversion"] -= .04
     elif regime in ("RANGO","LATERAL"):
-        weights["reversion"] += .06
-        weights["tendencia"] -= .03
-        weights["ruptura"] -= .03
+        weights["reversion"] += .05; weights["tendencia"] -= .025; weights["ruptura"] -= .025
     total_w = sum(weights.values())
     weights = {k:v/total_w for k,v in weights.items()}
-    signed = sum(families[k]*weights[k] for k in weights)
-    direction = "CALL" if signed >= 0 else "PUT"
-    side = 1 if direction=="CALL" else -1
-    family_values = [v*side for v in families.values()]
-    agreeing = sum(1 for v in family_values if v >= .15)
-    disagreeing = sum(1 for v in family_values if v <= -.15)
+    base_signed = float(sum(families[k]*weights[k] for k in weights))
+
+    # El precio manual siempre participa como ancla; su peso se reduce si los feeds difieren.
+    quote = {"available":False,"quotex":quotex_price,"twelve":live_price,"diff":None,"pips":None,"anchor_used":False,"warning":None}
+    if quotex_price is not None and live_price is not None:
+        diff = abs(float(quotex_price)-float(live_price)); pips = diff/pip_size(symbol)
+        quote.update({"available":True,"diff":diff,"pips":pips})
+        quote["anchor_used"] = True
+        if pips <= MAX_QUOTEX_DIFF_PIPS:
+            quote["anchor_weight"] = .14
+            quote["warning"] = "Cotizaciones dentro del margen configurado; precio Quotex incorporado al reanÃ¡lisis."
+        else:
+            quote["anchor_weight"] = .05
+            quote["warning"] = f"Diferencia alta ({pips:.1f} pips); el precio Quotex influye con peso reducido porque las fuentes no coinciden bien."
+    elif quotex_price is None:
+        quote["warning"] = "No se proporcionÃ³ precio de Quotex; anÃ¡lisis basado en Twelve Data."
+    else:
+        quote["warning"] = "No se obtuvo el precio puntual de Twelve Data; no se puede validar el anclaje."
+
+    if quotex_price is not None and not quote["anchor_used"]:
+        quote["anchor_used"] = True
+        quote["anchor_weight"] = .05
+        quote["warning"] = "No se pudo comparar el precio puntual; el precio Quotex se usa con peso reducido."
+    anchor = quote_anchor_score(d, quotex_price, advanced) if quote["anchor_used"] else 0.0
+    chart_bias = 0.0
+    screenshot_price = None
+    screenshot_price_diff_pips = None
+    chart_used = False
+    chart_note = "No se recibiÃ³ captura del grÃ¡fico."
+    if chart_context:
+        seen_symbol = str(chart_context.get("symbol_seen") or "").upper().replace(" ", "").replace("-", "/")
+        expected_symbol = symbol.upper().replace(" ", "")
+        seen_tf = str(chart_context.get("timeframe_seen") or "").upper().replace(" ", "")
+        symbol_match = not seen_symbol or seen_symbol.replace("/", "") == expected_symbol.replace("/", "")
+        tf_match = not seen_tf or seen_tf == tf
+        quality = safe_float(chart_context.get("chart_quality"), 0)
+        screenshot_price = safe_float(chart_context.get("visible_price"), 0) or None
+        if screenshot_price is not None and quotex_price is not None:
+            screenshot_price_diff_pips = abs(screenshot_price-float(quotex_price))/pip_size(symbol)
+            if screenshot_price_diff_pips > 3.0:
+                quality = 0.0
+                chart_note = f"Precio leÃ­do en captura difiere del precio escrito por {screenshot_price_diff_pips:.1f} pips; se descarta sesgo visual."
+        if symbol_match and tf_match and quality >= .35:
+            chart_bias = .55*safe_float(chart_context.get("trend_bias"),0) + .45*safe_float(chart_context.get("candle_bias"),0)
+            chart_bias = float(np.clip(chart_bias,-1,1)); chart_used = True
+            chart_note = str(chart_context.get("notes") or "Captura utilizada como confirmaciÃ³n visual secundaria.")[:220]
+        elif not chart_note.startswith("Precio leÃ­do"):
+            chart_note = "Captura no incorporada: par/temporalidad no coinciden o calidad visual insuficiente."
+
+    components = [(base_signed,.78)]
+    if quote["anchor_used"]: components.append((anchor,quote.get("anchor_weight",.05)))
+    if chart_used: components.append((chart_bias,.08))
+    final_signed = sum(value*weight for value,weight in components)/sum(weight for _,weight in components)
+    direction = "CALL" if final_signed >= 0 else "PUT"
+    side = 1 if direction == "CALL" else -1
+
+    directional_families = [v*side for v in families.values()]
+    agreeing = sum(1 for v in directional_families if v >= .12)
+    disagreeing = sum(1 for v in directional_families if v <= -.12)
     active = [v for v in blocks.values() if v != 0]
     block_agree = sum(1 for v in active if v*side > 0)
     block_disagree = sum(1 for v in active if v*side < 0)
-    # Confianza tÃ©cnica: consenso entre familias y bloques activos, no probabilidad de ganar.
-    family_consensus = agreeing / max(len(families),1)
-    active_consensus = block_agree / max(block_agree+block_disagree,1)
-    balance = abs(signed)
-    confidence = 50 + 25*family_consensus + 15*active_consensus + 10*min(balance,1)
-    confidence = max(50.0,min(99.0,confidence))
-    # CotizaciÃ³n de Quotex se compara con el precio puntual de Twelve Data.
-    quote = {"available":False,"quotex":quotex_price,"twelve":live_price,"pips":None,"warning":None}
-    if quotex_price is not None and live_price is not None:
-        diff = abs(float(quotex_price)-float(live_price))
-        pips = diff/pip_size(symbol)
-        quote.update({"available":True,"pips":pips})
-        if pips > MAX_QUOTEX_DIFF_PIPS:
-            quote["warning"] = f"Diferencia alta: {pips:.1f} pips. No entrar hasta verificar."
-            confidence = min(confidence, 70.0)
-    elif quotex_price is None:
-        quote["warning"] = "No se comparÃ³ el precio de Quotex."
-    else:
-        quote["warning"] = "No se pudo obtener el precio actual de Twelve Data."
-    # Cotizaciones muy alejadas bloquean confirmaciÃ³n, nunca se maquillan.
-    data_ok = len(d) >= MIN_CANDLES and r.close > 0
-    confirmed = confidence >= MIN_ENTRY_CONFIDENCE and disagreeing <= 1 and data_ok and quote["available"]
-    if quote["available"] and quote["pips"] > MAX_QUOTEX_DIFF_PIPS:
-        confirmed = False
-    if agreeing < 4:
-        confirmed = False
+    family_consensus = agreeing/max(len(families),1)
+    active_consensus = block_agree/max(block_agree+block_disagree,1)
+    # Fuerza tÃ©cnica transparente; no es probabilidad de acierto ni se fija en 85/90.
+    technical_strength = 50 + 45*(.55*abs(final_signed)+.30*family_consensus+.15*active_consensus)
+    technical_strength = float(np.clip(technical_strength,50,95))
     support = [k for k,v in families.items() if v*side > .12]
     against = [k for k,v in families.items() if v*side < -.12]
+    if technical_strength >= 78 and len(support) >= 7:
+        quality = "CONFLUENCIA TÃCNICA ALTA"
+    elif technical_strength >= 67:
+        quality = "CONFLUENCIA TÃCNICA MODERADA"
+    else:
+        quality = "CONFLUENCIA TÃCNICA BAJA â direcciÃ³n elegida por balance comparativo"
     return {
-        "direction":direction,"confidence":confidence,"confirmed":confirmed,
-        "regime":regime,"families":families,"blocks":blocks,"support":support,
-        "against":against,"active_blocks":len(active),"block_agree":block_agree,
-        "block_disagree":block_disagree,"price":float(r.close),"quote":quote,
+        "direction":direction,"confidence":technical_strength,"quality":quality,
+        "regime":regime,"families":families,"weights":weights,"blocks":blocks,
+        "support":support,"against":against,"active_blocks":len(active),
+        "block_agree":block_agree,"block_disagree":block_disagree,
+        "price":float(r.close),"analysis_price":float(quotex_price if quotex_price is not None else (live_price if live_price is not None else r.close)),
+        "quote":quote,"anchor_score":anchor,"chart_bias":chart_bias,"chart_used":chart_used,
+        "chart_note":chart_note,"screenshot_price":screenshot_price,
+        "screenshot_price_diff_pips":screenshot_price_diff_pips,
+        "advanced":advanced,"structure":st,
         "rsi":float(r.rsi14),"adx":float(r.adx),"candle":cndl,
     }
 
@@ -468,41 +658,49 @@ def build_signal_message(symbol,tf,result):
     direction = result["direction"]
     is_call = direction == "CALL"
     color = "ð¢" if is_call else "ð´"
-    status = "â ENTRY CONFIRMED â" if result["confirmed"] else "â³ SEÃAL NO CONFIRMADA â³"
     time_text = next_candle_time(tf).strftime("%H:%M UTC")
-    expiry = TIMEFRAMES[tf]["minutes"]
     q = result["quote"]
     lines = [
-        status,
-        "",
-        f"ð Par: {symbol}",
-        f"â ExpiraciÃ³n: {tf}",
-        f"ð DirecciÃ³n: {color} {direction}",
-        f"â° Hora de entrada: {time_text}",
-        "",
-        f"ð¯ Confianza tÃ©cnica: {result['confidence']:.0f}%",
-        f"ð§  Bloques revisados: {len(result['blocks'])} estrategias",
+        "ââââââââââââââââââ", "ð£ SEÃAL FOREX â REANÃLISIS DINÃMICO", "ââââââââââââââââââ", "",
+        f"ð Par: {symbol}", f"â Temporalidad: {tf}",
+        f"ð DIRECCIÃN: {color} {direction} ({'SUBE' if is_call else 'BAJA'})",
+        f"â° PrÃ³xima vela: {time_text}", f"â ExpiraciÃ³n orientativa: {TIMEFRAMES[tf]['minutes']} minuto(s)", "",
+        f"ð¯ Fuerza de confluencia tÃ©cnica: {result['confidence']:.0f}/100",
+        f"ð Calidad: {result['quality']}",
+        f"ð§  Bloques tÃ©cnicos: {len(result['blocks'])}",
         f"ð¤ Bloques activos a favor: {result['block_agree']}",
-        f"âï¸ Familias a favor: {len(result['support'])}/8",
+        f"âï¸ Familias a favor: {len(result['support'])}/{len(result['families'])}",
+        f"ð Contexto: {result['regime']}",
     ]
-    if not result["confirmed"]:
-        lines += ["",f"â ï¸ No se confirma entrada: se exige al menos {MIN_ENTRY_CONFIDENCE:.0f}% y confluencia suficiente."]
-    if q["available"]:
-        lines += ["",f"ð± Precio Quotex: {api_price_format(symbol,q['quotex'])}",
-                  f"ð± Precio Twelve Data: {api_price_format(symbol,q['twelve'])}",
-                  f"ð Diferencia: {q['pips']:.1f} pips"]
-    if q.get("warning"):
-        lines += [f"â ï¸ {q['warning']}"]
-    lines += ["",f"ð Contexto: {result['regime']}"]
-    if result["support"]:
-        lines += ["ð A favor: "+", ".join(result["support"][:4])]
-    if result["against"]:
-        lines += ["ð En contra: "+", ".join(result["against"][:3])]
-    lines += ["","La confianza es una puntuaciÃ³n de consenso tÃ©cnico, no una probabilidad ni garantÃ­a de ganancia."]
+    if q["quotex"] is not None:
+        lines += ["",f"ð± Precio Quotex introducido: {api_price_format(symbol,q['quotex'])}"]
+    if q["twelve"] is not None:
+        lines += [f"ð± Precio puntual Twelve Data: {api_price_format(symbol,q['twelve'])}"]
+    lines += [f"ð Precio usado como referencia: {api_price_format(symbol,result['analysis_price'])}",
+              f"ð Diferencia entre fuentes: {q['pips']:.1f} pips" if q['pips'] is not None else "ð Diferencia entre fuentes: no disponible"]
+    if q.get("warning"): lines.append("â ï¸ "+q["warning"])
+    lines += ["", "ð§® REANÃLISIS DEL PRECIO", f"â¢ Influencia de ubicaciÃ³n del precio: {result['anchor_score']:+.2f}",
+              f"â¢ Captura visual incorporada: {'SÃ­' if result['chart_used'] else 'No'}"]
+    if result["screenshot_price"] is not None:
+        lines.append(f"â¢ Precio leÃ­do en captura: {api_price_format(symbol,result['screenshot_price'])}")
+    if result["screenshot_price_diff_pips"] is not None:
+        lines.append(f"â¢ Diferencia captura/precio escrito: {result['screenshot_price_diff_pips']:.1f} pips")
+    if result["chart_used"]: lines.append(f"â¢ Sesgo visual secundario: {result['chart_bias']:+.2f}")
+    lines.append(f"â¢ Nota visual: {result['chart_note']}")
+    lines += ["", "ð§  FAMILIAS A FAVOR", ", ".join(result['support'][:8]) if result['support'] else "La direcciÃ³n se eligiÃ³ por comparaciÃ³n, con pocas familias a favor."]
+    lines += ["", "â ï¸ FAMILIAS EN CONTRA", ", ".join(result['against'][:8]) if result['against'] else "Sin contradicciones fuertes detectadas."]
+    adv=result["advanced"]
+    lines += ["", "ð¬ BLOQUES ADICIONALES", f"â¢ Perfil de precio: POC {api_price_format(symbol,adv['poc'])} ({adv['profile_label']})",
+              f"â¢ PresiÃ³n de velas (proxy): {adv['pressure_proxy']:+.2f} â no es order flow real",
+              f"â¢ Estructura de swings: {adv['swing_score']:+.2f}", f"â¢ Volatilidad ATR relativa: {adv['atr_ratio']:.2f}x",
+              f"â¢ SesiÃ³n aproximada: {adv['session']}", f"â¢ RSI: {result['rsi']:.1f} | ADX: {result['adx']:.1f}"]
+    lines += ["", "La fuerza mostrada mide confluencia tÃ©cnica, no probabilidad de ganar. Forex spot no ofrece volumen centralizado; los proxies no son datos reales de order flow. Twelve Data y Quotex pueden tener spreads y cotizaciones distintos."
+    ]
     return "\n".join(lines)
 
-async def run_analysis_and_send(message,symbol,tf,quotex_price=None):
-    status = await message.reply_text(f"â³ Analizando {symbol} {tf}: 45 bloques y contexto de temporalidades...")
+
+async def run_analysis_and_send(message,symbol,tf,quotex_price=None,chart_context=None):
+    status = await message.reply_text(f"â³ Analizando {symbol} {tf}: bloques tÃ©cnicos ampliados, precio Quotex y temporalidades...")
     try:
         frames_task = get_analysis_frames(symbol)
         price_task = get_live_twelve_price(symbol)
@@ -514,7 +712,7 @@ async def run_analysis_and_send(message,symbol,tf,quotex_price=None):
             logger.warning("Precio live no disponible: %s",price_result)
         if tf not in frames_result:
             raise RuntimeError(f"No hay velas suficientes para {tf}.")
-        result = analyze_market(frames_result,tf,symbol,quotex_price,live_price)
+        result = analyze_market(frames_result,tf,symbol,quotex_price,live_price,chart_context)
         await message.reply_text(build_signal_message(symbol,tf,result))
     except Exception as exc:
         logger.exception("Error analizando %s %s",symbol,tf)
@@ -538,14 +736,43 @@ async def quote_price_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await update.message.reply_text("Escribe solo el precio actual de Quotex. Ejemplo: 1.08395")
         return
-    symbol,tf = state["symbol"],state["timeframe"]
-    USER_STATE.pop(uid,None)
+    state.update({"step":"quotex_screenshot","quotex_price":price})
+    USER_STATE[uid] = state
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Continuar sin captura",callback_data="IMG:SKIP")],
+                                     [InlineKeyboardButton("Cancelar",callback_data="CANCEL")]])
+    await update.message.reply_text(
+        f"Precio Quotex recibido: {api_price_format(state['symbol'],price)}\n\n"
+        "Ahora envÃ­ame una CAPTURA del grÃ¡fico de Quotex donde se vea el par y las velas. "
+        "La captura serÃ¡ una confirmaciÃ³n visual secundaria; Twelve Data seguirÃ¡ aportando los cÃ¡lculos numÃ©ricos.",
+        reply_markup=keyboard)
+
+async def screenshot_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    state = USER_STATE.get(uid)
+    if not state or state.get("step") != "quotex_screenshot":
+        return
+    if not update.message.photo:
+        await update.message.reply_text("EnvÃ­ame la captura como imagen o pulsa Continuar sin captura.")
+        return
     lock = get_user_lock(uid)
     if lock.locked():
         await update.message.reply_text("Ya tienes un anÃ¡lisis en curso.")
         return
     async with lock:
-        await run_analysis_and_send(update.message,symbol,tf,price)
+        status = await update.message.reply_text("ð¼ï¸ Revisando la captura y combinÃ¡ndola con los datos numÃ©ricos...")
+        chart_context = None
+        try:
+            photo = update.message.photo[-1]
+            telegram_file = await context.bot.get_file(photo.file_id)
+            image_bytes = bytes(await telegram_file.download_as_bytearray())
+            chart_context = await analyze_chart_screenshot(image_bytes,"image/jpeg",state["symbol"],state["timeframe"])
+        except Exception as exc:
+            logger.warning("No se pudo analizar la captura: %s",exc)
+            await update.message.reply_text(f"â ï¸ No pude incorporar la captura: {str(exc)[:180]}\nContinuarÃ© con el precio que escribiste y las velas de Twelve Data.")
+        USER_STATE.pop(uid,None)
+        await run_analysis_and_send(update.message,state["symbol"],state["timeframe"],state.get("quotex_price"),chart_context)
+        try: await status.delete()
+        except Exception: pass
 
 async def button_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -564,6 +791,20 @@ async def button_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
         USER_STATE[uid] = {"step":"timeframe","symbol":symbol}
         await query.edit_message_text(f"Par seleccionado: {symbol}\n\nElige la temporalidad:",reply_markup=timeframe_keyboard())
         return
+    if query.data == "IMG:SKIP":
+        state = USER_STATE.get(uid)
+        if not state or state.get("step") != "quotex_screenshot":
+            await query.edit_message_text("La selecciÃ³n expirÃ³. Usa /analizar.")
+            return
+        USER_STATE.pop(uid,None)
+        lock = get_user_lock(uid)
+        if lock.locked():
+            await query.edit_message_text("Ya tienes un anÃ¡lisis en curso.")
+            return
+        async with lock:
+            await query.edit_message_text("â³ Analizando precio Quotex y velas de Twelve Data sin captura...")
+            await run_analysis_and_send(query.message,state["symbol"],state["timeframe"],state.get("quotex_price"),None)
+        return
     if query.data.startswith("TF:"):
         tf = query.data.split(":",1)[1]
         state = USER_STATE.get(uid)
@@ -581,7 +822,7 @@ async def button_handler(update:Update,context:ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             f"Par: {state['symbol']} | Temporalidad: {tf}\n\n"
             "Escribe el precio ACTUAL que ves en Quotex para comparar las cotizaciones.\n"
-            "Ejemplo: 1.08395\n\nSi no lo tienes, pulsa Continuar sin comparar.",
+            "Ejemplo: 1.08395\n\nSi no lo tienes, pulsa Continuar sin comparar para analizar solo con Twelve Data.",
             reply_markup=keyboard
         )
         return
@@ -633,6 +874,7 @@ def main():
     app.add_handler(CommandHandler("analizar",analizar))
     app.add_handler(CommandHandler("cancelar",cancelar))
     app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_handler(MessageHandler(filters.PHOTO, screenshot_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,quote_price_handler))
     app.add_error_handler(error_handler)
     logger.info("Bot Forex iniciado.")
